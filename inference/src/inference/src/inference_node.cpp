@@ -54,243 +54,98 @@ void InferenceNode::setup_model(std::unique_ptr<ModelContext>& ctx, std::string 
         *ctx->memory_info, ctx->output_buffer.data(), ctx->output_buffer.size(), ctx->output_shape.data(), ctx->output_shape.size()));
 }
 
+void InferenceNode::setup_motors(){
+    size_t count = 0;
+    motors_.resize(joint_num_);
+    for (size_t i = 0; i < motor_interface_.size(); ++i){
+        for (size_t j = 0; j < motor_num_[i]; ++j){
+            motors_[count] = MotorDriver::create_motor(motor_id_[count], motor_interface_type_, motor_interface_[i], motor_type_, motor_model_[count], master_id_offset_);
+            count += 1;
+        }
+    }
+}
+
+void InferenceNode::setup_imu(){
+    imu_ = IMUDriver::create_imu(imu_id_, imu_interface_type_, imu_interface_, imu_type_, baudrate_);
+}
+
 void InferenceNode::reset() {
     is_running_.store(false);
     std::fill(obs_.begin(), obs_.end(), 0.0f);
     std::fill(joint_obs_.begin(), joint_obs_.end(), 0.0f);
     std::fill(motion_pos_.begin(), motion_pos_.end(), 0.0f);
     std::fill(motion_vel_.begin(), motion_vel_.end(), 0.0f);
+    std::fill(cmd_vel_.begin(), cmd_vel_.end(), 0.0f);
+    std::fill(quat_.begin(), quat_.end(), 0.0f);
+    std::fill(ang_vel_.begin(), ang_vel_.end(), 0.0f);
     if (active_ctx_) {
         std::fill(active_ctx_->input_buffer.begin(), active_ctx_->input_buffer.end(), 0.0f);
         std::fill(active_ctx_->output_buffer.begin(), active_ctx_->output_buffer.end(), 0.0f);
     }
+    std::fill(act_.begin(), act_.end(), 0.0f);
     std::fill(last_act_.begin(), last_act_.end(), 0.0f);
-    auto new_act = std::make_shared<std::vector<float>>(joint_num_, 0.0);
-    auto new_tmp_act = std::make_shared<std::vector<float>>(joint_num_, 0.0);
-    std::atomic_store(&act_, new_act);
-    std::atomic_store(&tmp_act_, new_tmp_act);
-    auto new_write_buffer = std::make_shared<SensorData>(perception_obs_num_);
-    new_write_buffer->imu_obs[0] = 1.0;
-    std::atomic_store(&write_buffer_, new_write_buffer);
-    auto new_tmp_data = std::make_shared<SensorData>(perception_obs_num_);
-    new_tmp_data->imu_obs[0] = 1.0;
-    std::atomic_store(&tmp_data_, new_tmp_data);
+    std::fill(joint_torques_.begin(), joint_torques_.end(), 0.0f);
     is_first_frame_ = true;
     motion_frame_ = 0;
     is_interrupt_.store(false);
     is_beyondmimic_.store(false);
+    if(use_interrupt_){
+        std::fill(interrupt_action_.begin(), interrupt_action_.end(), 0.0f);
+    }
     if(use_attn_enc_){
         std::fill(perception_obs_.begin(), perception_obs_.end(), 0.0f);
     }
 }
 
-void InferenceNode::subs_cmd_callback(const std::shared_ptr<geometry_msgs::msg::Twist> msg){
-    if(!is_joy_control_){
-        auto data = std::atomic_load(&write_buffer_); // 原子加载
-        data->vx = std::clamp(msg->linear.x, -0.4, 0.6);
-        data->vy = std::clamp(msg->linear.y, -0.4, 0.4);
-        data->dyaw = std::clamp(msg->angular.z, -1.0, 1.0);
-    }
-}
-
-void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Joy> msg) {
-    if (is_joy_control_){
-        auto data = std::atomic_load(&write_buffer_); // 原子加载
-        data->vx = std::clamp(msg->axes[3] * 0.6, -0.4, 0.6);
-        data->vy = std::clamp(msg->axes[2] * 0.4, -0.4, 0.4);
-            if (msg->buttons[6] == 1) {
-            data->dyaw = std::clamp(msg->buttons[6] * 1.0, 0.0, 1.0);
-            } else if (msg->buttons[7] == 1) {
-            data->dyaw = std::clamp(-msg->buttons[7] * 1.0, -1.0, 0.0);
-            } else {
-            data->dyaw = 0.0;
-        }
-    }
-    if ((msg->buttons[0] == 1 && msg->buttons[0] != last_button0_) || (msg->buttons[1] == 1 && msg->buttons[1] != last_button1_)) {
-        reset();
-        RCLCPP_INFO(this->get_logger(), "Inference paused");
-    }
-    if (msg->buttons[2] == 1 && msg->buttons[2] != last_button2_) {
-        is_running_.store(!is_running_.load());
-        RCLCPP_INFO(this->get_logger(), "Inference %s", is_running_.load() ? "started" : "paused");
-    }
-    if (msg->buttons[3] == 1 && msg->buttons[3] != last_button3_) {
-        is_joy_control_.store(!is_joy_control_);
-        RCLCPP_INFO(this->get_logger(), "Controlled by %s", is_joy_control_.load() ? "joy" : "/cmd_vel");
-    }
-    if (use_interrupt_ || use_beyondmimic_) {
-        if (msg->buttons[4] == 1 && msg->buttons[4] != last_button4_) {
-            if(use_interrupt_){
-                is_interrupt_.store(!is_interrupt_.load());
-                RCLCPP_INFO(this->get_logger(), "Interrupt mode %s", is_interrupt_.load() ? "enabled" : "disabled");
-            }
-            if(use_beyondmimic_){
-                is_running_.store(false);
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                is_beyondmimic_.store(!is_beyondmimic_.load());
-                bool is_beyondmimic = is_beyondmimic_.load();
-                active_ctx_ = is_beyondmimic ? motion_ctx_.get() : normal_ctx_.get();
-                int obs_num = is_beyondmimic ? motion_obs_num_ : obs_num_;
-                obs_.resize(obs_num);
-                std::fill(obs_.begin(), obs_.end(), 0.0f);
-                std::fill(joint_obs_.begin(), joint_obs_.end(), 0.0f);
-                std::fill(motion_pos_.begin(), motion_pos_.end(), 0.0f);
-                std::fill(motion_vel_.begin(), motion_vel_.end(), 0.0f);
-                std::fill(active_ctx_->input_buffer.begin(), active_ctx_->input_buffer.end(), 0.0f);
-                std::fill(active_ctx_->output_buffer.begin(), active_ctx_->output_buffer.end(), 0.0f);
-                std::fill(last_act_.begin(), last_act_.end(), 0.0f);
-                is_first_frame_ = true;
-                motion_frame_ = 0;
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                is_running_.store(true);
-                RCLCPP_INFO(this->get_logger(), "Beyondmimic mode %s", is_beyondmimic ? "enabled" : "disabled");
-            }
-        }
-        last_button4_ = msg->buttons[4];
-    }
-    last_button0_ = msg->buttons[0];
-    last_button1_ = msg->buttons[1];
-    last_button2_ = msg->buttons[2];
-    last_button3_ = msg->buttons[3];
-}
-
-void InferenceNode::subs_left_leg_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg) {
-    auto data = std::atomic_load(&write_buffer_); // 原子加载
-    for (int i = 0; i < 6; i++) {
-        if (msg->position[i] > joint_limits_upper_[i] || msg->position[i] < joint_limits_lower_[i]){
-            is_running_.store(false);
-            RCLCPP_WARN(this->get_logger(), "Left leg joint %d out of limits, inference paused!", i+1);
-            return;
-        }
-        data->left_leg_obs[i] = msg->position[i];
-        data->left_leg_obs[6 + i] = msg->velocity[i];
-    }
-}
-
-void InferenceNode::subs_right_leg_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg) {
-    auto data = std::atomic_load(&write_buffer_); // 原子加载
-    for (int i = 0; i < 7; i++) {
-        if (msg->position[i] > joint_limits_upper_[6+i] || msg->position[i] < joint_limits_lower_[6+i]){
-            is_running_.store(false);
-            RCLCPP_WARN(this->get_logger(), "Right leg joint %d out of limits, inference paused!", i+1);
-            return;
-        }
-        data->right_leg_obs[i] = msg->position[i];
-        data->right_leg_obs[7 + i] = msg->velocity[i];
-    }
-}
-
-void InferenceNode::subs_left_arm_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg) {
-    auto data = std::atomic_load(&write_buffer_); // 原子加载
-    for (int i = 0; i < 5; i++) {
-        if (msg->position[i] > joint_limits_upper_[13+i] || msg->position[i] < joint_limits_lower_[13+i]){
-            is_running_.store(false);
-            RCLCPP_WARN(this->get_logger(), "Left arm joint %d out of limits, inference paused!", i+1);
-            return;
-        }
-        data->left_arm_obs[i] = msg->position[i];
-        data->left_arm_obs[5 + i] = msg->velocity[i];
-    }
-}
-
-void InferenceNode::subs_right_arm_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg) {
-    auto data = std::atomic_load(&write_buffer_); // 原子加载
-    for (int i = 0; i < 5; i++) {
-        if (msg->position[i] > joint_limits_upper_[18+i] || msg->position[i] < joint_limits_lower_[18+i]){
-            is_running_.store(false);
-            RCLCPP_WARN(this->get_logger(), "Right arm joint %d out of limits, inference paused!", i+1);
-            return;
-        }
-        data->right_arm_obs[i] = msg->position[i];
-        data->right_arm_obs[5 + i] = msg->velocity[i];
-    }
-}
-
-void InferenceNode::subs_IMU_callback(const std::shared_ptr<sensor_msgs::msg::Imu> msg) {
-    auto data = std::atomic_load(&write_buffer_); // 原子加载
-    data->imu_obs[0] = msg->orientation.w;
-    data->imu_obs[1] = msg->orientation.x;
-    data->imu_obs[2] = msg->orientation.y;
-    data->imu_obs[3] = msg->orientation.z;
-    data->imu_obs[4] = gyro_alpha_ * msg->angular_velocity.x + (1 - gyro_alpha_) * data->imu_obs[4];
-    data->imu_obs[5] = gyro_alpha_ * msg->angular_velocity.y + (1 - gyro_alpha_) * data->imu_obs[5];
-    data->imu_obs[6] = gyro_alpha_ * msg->angular_velocity.z + (1 - gyro_alpha_) * data->imu_obs[6];
-}
-
-void InferenceNode::subs_elevation_callback(const std::shared_ptr<std_msgs::msg::Float32MultiArray> msg){
-    if(use_attn_enc_){
-        auto data = std::atomic_load(&write_buffer_); // 原子加载
-        std::vector<float>& elevation_obs = data->elevation_obs;
-        for(int i = 0; i < perception_obs_num_; i++){
-            elevation_obs[i] = msg->data[i];
-        }
-    }
-}
-
-void InferenceNode::publish_joint_states() {
-    if(!is_running_.load()){
-        return;
-    }
-    auto act = std::atomic_load(&act_); // 原子加载
-    for (size_t i = 0; i < act->size(); i++) {
-        (*act)[i] = act_alpha_ * (*act)[i] + (1 - act_alpha_) * last_act_[i];
-    }
-    last_act_ = *act;
-    auto left_leg_message = sensor_msgs::msg::JointState();
-    left_leg_message.header.stamp = this->now();
-    left_leg_message.name = {"joint1", "joint2", "joint3", "joint4", "joint5", "joint6"};
-    left_leg_message.position = {(*act)[0], (*act)[1], (*act)[2], (*act)[3], (*act)[4], (*act)[5]};
-    left_leg_message.velocity = {0, 0, 0, 0, 0, 0};
-    left_leg_message.effort = {0, 0, 0, 0, 0, 0};
-    left_leg_publisher_->publish(left_leg_message);
-
-    auto right_leg_message = sensor_msgs::msg::JointState();
-    right_leg_message.header.stamp = this->now();
-    right_leg_message.name = {"joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"};
-    right_leg_message.position = {(*act)[6], (*act)[7], (*act)[8], (*act)[9], (*act)[10], (*act)[11], (*act)[12]};
-    right_leg_message.velocity = {0, 0, 0, 0, 0, 0, 0};
-    right_leg_message.effort = {0, 0, 0, 0, 0, 0, 0};
-    right_leg_publisher_->publish(right_leg_message);
-
-    if(!is_interrupt_.load()){
-        auto left_arm_message = sensor_msgs::msg::JointState();
-        left_arm_message.header.stamp = this->now();
-        left_arm_message.name = {"joint1", "joint2", "joint3", "joint4", "joint5"};
-        left_arm_message.position = {(*act)[13], (*act)[14], (*act)[15], (*act)[16], (*act)[17]};
-        left_arm_message.velocity = {0, 0, 0, 0, 0};
-        left_arm_message.effort = {0, 0, 0, 0, 0};
-        left_arm_publisher_->publish(left_arm_message);
-
-        auto right_arm_message = sensor_msgs::msg::JointState();
-        right_arm_message.header.stamp = this->now();
-        right_arm_message.name = {"joint1", "joint2", "joint3", "joint4", "joint5"};
-        right_arm_message.position = {(*act)[18], (*act)[19], (*act)[20], (*act)[21], (*act)[22]};
-        right_arm_message.velocity = {0, 0, 0, 0, 0};
-        right_arm_message.effort = {0, 0, 0, 0, 0};
-        right_arm_publisher_->publish(right_arm_message);
-    }
-}
-
-void InferenceNode::get_gravity_b(const SensorData& data, int offset) {
-    float w, x, y, z;
-    w = data.imu_obs[0];
-    x = data.imu_obs[1];
-    y = data.imu_obs[2];
-    z = data.imu_obs[3];
-
-    Eigen::Quaternionf q_b2w(w, x, y, z);
-    Eigen::Vector3f gravity_w(0.0f, 0.0f, -1.0f);
-    Eigen::Quaternionf q_w2b = q_b2w.inverse();
-    Eigen::Vector3f gravity_b = q_w2b * gravity_w;
-    if (gravity_b.z() > gravity_z_upper_){
-        is_running_.store(false);
-        RCLCPP_WARN(this->get_logger(), "Robot fell down! Inference paused.");
+void InferenceNode::apply_action() {
+    if(!is_running_.load() || !is_init_.load()){
         return;
     }
 
-    obs_[0 + offset] = gravity_b.x() * obs_scales_gravity_b_;
-    obs_[1 + offset] = gravity_b.y() * obs_scales_gravity_b_;
-    obs_[2 + offset] = gravity_b.z() * obs_scales_gravity_b_;
+    std::vector<float> motor_target;
+    {
+        std::unique_lock<std::mutex> lock(act_mutex_);
+        for (size_t i = 0; i < act_.size(); i++) {
+            act_[i] = act_alpha_ * act_[i] + (1 - act_alpha_) * last_act_[i];
+        }
+        last_act_ = act_;
+        motor_target = act_;
+    }
+
+    if(use_interrupt_ && is_interrupt_.load()){
+        std::unique_lock<std::mutex> lock(interrupt_mutex_);
+        for (size_t i = 0; i < 10; i++) {
+            motor_target[14 + i] = interrupt_action_[i];
+        }
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(joint_mutex_);
+        std::vector<std::function<void()>> tasks;
+        size_t count = 0;
+        exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int idx) {
+            joint_obs_[idx] = motor->get_motor_pos() * motor_sign_[idx];
+            joint_obs_[joint_num_ + idx] = motor->get_motor_spd() * motor_sign_[idx];
+            joint_torques_[idx] = motor->get_motor_current() * motor_sign_[idx];
+            if (motor->get_response_count() > offline_threshold_) {
+                RCLCPP_FATAL(this->get_logger(), "Motor ID %d is offline! Shutting down...", idx);
+                rclcpp::shutdown();
+            }
+        });
+
+        if (!close_chain_motor_id_.empty()){
+            process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, joint_torques_.data(), motor_target.data(), false);
+        }
+    }
+
+    exec_motors_parallel([this, &motor_target](std::shared_ptr<MotorDriver>& motor, int idx) {
+        if (std::find(close_chain_motor_id_.begin(), close_chain_motor_id_.end(), idx) == close_chain_motor_id_.end()){
+            motor->motor_mit_cmd(motor_target[idx] * motor_sign_[idx], 0.0f, kp_[idx], kd_[idx], 0.0f);
+        } else {
+            motor->motor_mit_cmd(0.0f, 0.0f, 0.0f, 0.0f, motor_target[idx] * motor_sign_[idx]);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    });
 }
 
 void InferenceNode::inference() {
@@ -306,8 +161,6 @@ void InferenceNode::inference() {
             continue;
         }
 
-        tmp_data_ = std::atomic_exchange(&write_buffer_, tmp_data_);
-        
         int offset = 0;
 
         if(is_beyondmimic_.load()){
@@ -324,40 +177,42 @@ void InferenceNode::inference() {
             offset += joint_num_ * 2;
         }
 
+        ang_vel_ = imu_->get_ang_vel();
         for (int i = 0; i < 3; i++) {
-            obs_[i + offset] = tmp_data_->imu_obs[4 + i] * obs_scales_ang_vel_;
+            obs_[i + offset] = ang_vel_[i] * obs_scales_ang_vel_;
         }
         offset += 3;
-
-        get_gravity_b(*tmp_data_, offset);
+        quat_ = imu_->get_quat();
+        Eigen::Quaternionf q_b2w(quat_[0], quat_[1], quat_[2], quat_[3]);
+        Eigen::Vector3f gravity_w(0.0f, 0.0f, -1.0f);
+        Eigen::Quaternionf q_w2b = q_b2w.inverse();
+        Eigen::Vector3f gravity_b = q_w2b * gravity_w;
+        if (gravity_b.z() > gravity_z_upper_){
+            RCLCPP_FATAL(this->get_logger(), "Robot fell down! Shutting down...");
+            rclcpp::shutdown();
+            return;
+        }
+        obs_[0 + offset] = gravity_b.x() * obs_scales_gravity_b_;
+        obs_[1 + offset] = gravity_b.y() * obs_scales_gravity_b_;
+        obs_[2 + offset] = gravity_b.z() * obs_scales_gravity_b_;
         offset += 3;
+        publish_imu();
 
         if (!is_beyondmimic_.load()){
-        obs_[0 + offset] = tmp_data_->vx * obs_scales_lin_vel_;
-        obs_[1 + offset] = tmp_data_->vy * obs_scales_lin_vel_;
-        obs_[2 + offset] = tmp_data_->dyaw * obs_scales_ang_vel_;
-        offset += 3;
+            std::unique_lock<std::mutex> lock(cmd_mutex_);
+            obs_[0 + offset] = cmd_vel_[0] * obs_scales_lin_vel_;
+            obs_[1 + offset] = cmd_vel_[1] * obs_scales_lin_vel_;
+            obs_[2 + offset] = cmd_vel_[2] * obs_scales_ang_vel_;
+            offset += 3;
         }
 
-        for (int i = 0; i < 6; i++) {
-            joint_obs_[i] = tmp_data_->left_leg_obs[i] * obs_scales_dof_pos_;
-            joint_obs_[joint_num_ + i] = tmp_data_->left_leg_obs[6 + i] * obs_scales_dof_vel_;
-        }
-        for (int i = 0; i < 7; i++) {
-            joint_obs_[6 + i] = tmp_data_->right_leg_obs[i] * obs_scales_dof_pos_;
-            joint_obs_[joint_num_ + 6 + i] = tmp_data_->right_leg_obs[7 + i] * obs_scales_dof_vel_;
-        }
-        for (int i = 0; i < 5; i++) {
-            joint_obs_[13 + i] = tmp_data_->left_arm_obs[i] * obs_scales_dof_pos_;
-            joint_obs_[joint_num_ + 13 + i] = tmp_data_->left_arm_obs[5 + i] * obs_scales_dof_vel_;
-        }
-        for (int i = 0; i < 5; i++) {
-            joint_obs_[18 + i] = tmp_data_->right_arm_obs[i] * obs_scales_dof_pos_;
-            joint_obs_[joint_num_ + 18 + i] = tmp_data_->right_arm_obs[5 + i] * obs_scales_dof_vel_;
-        }
-        for (int i = 0; i < joint_num_; i++) {
-            obs_[offset + i] = joint_obs_[usd2urdf_[i]];
-            obs_[offset + joint_num_ + i] = joint_obs_[joint_num_ + usd2urdf_[i]];
+        {
+            std::unique_lock<std::mutex> lock(joint_mutex_);
+            for (int i = 0; i < joint_num_; i++) {
+                obs_[offset + i] = joint_obs_[usd2urdf_[i]] * obs_scales_dof_pos_;
+                obs_[offset + joint_num_ + i] = joint_obs_[joint_num_ + usd2urdf_[i]] * obs_scales_dof_vel_;
+            }
+            publish_joint_states();
         }
         offset += joint_num_ * 2;
 
@@ -368,17 +223,13 @@ void InferenceNode::inference() {
 
         if (use_interrupt_){
             obs_[offset] = is_interrupt_.load() ? 1.0 : 0.0;
-        }
-
-        if (use_attn_enc_){
-            for(int i = 0; i < perception_obs_num_; i++){
-                perception_obs_[i] = tmp_data_->elevation_obs[i];
-            }
+            offset += 1;
         }
 
         std::transform(obs_.begin(), obs_.end(), obs_.begin(), [this](float val) {
             return std::clamp(val, -clip_observations_, clip_observations_);
         });
+
 
         bool is_beyondmimic = is_beyondmimic_.load();
         int obs_num = is_beyondmimic ? motion_obs_num_: obs_num_;
@@ -388,6 +239,7 @@ void InferenceNode::inference() {
                 std::copy(obs_.begin(), obs_.end(), active_ctx_->input_buffer.begin() + i * obs_num);
             }
             if(use_attn_enc_){
+                std::unique_lock<std::mutex> lock(perception_mutex_);
                 std::copy(perception_obs_.begin(), perception_obs_.end(), active_ctx_->input_buffer.begin() + frame_stack * obs_num);
             }
             is_first_frame_ = false;
@@ -395,6 +247,7 @@ void InferenceNode::inference() {
             std::copy(active_ctx_->input_buffer.begin() + obs_num, active_ctx_->input_buffer.begin() + frame_stack * obs_num, active_ctx_->input_buffer.begin());
             std::copy(obs_.begin(), obs_.end(), active_ctx_->input_buffer.begin() + (frame_stack - 1) * obs_num);
             if(use_attn_enc_){
+                std::unique_lock<std::mutex> lock(perception_mutex_);
                 std::copy(perception_obs_.begin(), perception_obs_.end(), active_ctx_->input_buffer.begin() + frame_stack * obs_num);
             }
         }
@@ -402,14 +255,16 @@ void InferenceNode::inference() {
         active_ctx_->session->Run(Ort::RunOptions{nullptr}, 
             active_ctx_->input_names_raw.data(), active_ctx_->input_tensor.get(), active_ctx_->num_inputs,
             active_ctx_->output_names_raw.data(), active_ctx_->output_tensor.get(), active_ctx_->num_outputs);
-
-        for (int i = 0; i < active_ctx_->output_buffer.size(); i++) {
-            active_ctx_->output_buffer[i] = std::clamp(active_ctx_->output_buffer[i], -clip_actions_, clip_actions_);
-            (*tmp_act_)[usd2urdf_[i]] = active_ctx_->output_buffer[i];
-            (*tmp_act_)[usd2urdf_[i]] = (*tmp_act_)[usd2urdf_[i]] * action_scale_;
+        
+        {
+            std::unique_lock<std::mutex> lock(act_mutex_);
+            for (int i = 0; i < active_ctx_->output_buffer.size(); i++) {
+                active_ctx_->output_buffer[i] = std::clamp(active_ctx_->output_buffer[i], -clip_actions_, clip_actions_);
+                act_[usd2urdf_[i]] = active_ctx_->output_buffer[i];
+                act_[usd2urdf_[i]] = act_[usd2urdf_[i]] * action_scale_ + joint_default_angle_[usd2urdf_[i]];
+            }
+            publish_action();
         }
-        tmp_act_ = std::atomic_exchange(&act_, tmp_act_);
-
 
         auto loop_end = std::chrono::steady_clock::now();
         // 使用微秒进行计算
@@ -425,12 +280,154 @@ void InferenceNode::inference() {
     }
 }
 
+void InferenceNode::reset_motors() {
+    size_t count = 0;
+    std::vector<float> motor_default_q(joint_default_angle_.begin(), joint_default_angle_.end());
+
+    if (!close_chain_motor_id_.empty()){
+        std::vector<float> dummy_vel(joint_num_, 0.0f);
+        std::vector<float> dummy_tau(joint_num_, 0.0f);
+        std::vector<float> dummy_target(joint_num_, 0.0f);
+        process_close_chain(motor_default_q.data(), dummy_vel.data(), dummy_tau.data(), dummy_target.data(), true);
+    }
+
+    exec_motors_parallel([this, &motor_default_q](std::shared_ptr<MotorDriver>& motor, int idx) {
+        if (std::find(close_chain_motor_id_.begin(), close_chain_motor_id_.end(), idx) == close_chain_motor_id_.end()) {
+                motor->motor_mit_cmd(motor_default_q[idx] * motor_sign_[idx], 0.0f, kp_[idx]/2.0f, kd_[idx]/2.0f, 0.0f);
+        } else {
+                motor->motor_mit_cmd(motor_default_q[idx] * motor_sign_[idx], 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    });
+}
+
+void InferenceNode::read_motors() {
+    {
+        std::unique_lock<std::mutex> lock(joint_mutex_);
+        exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int idx) {
+            motor->refresh_motor_status();
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            joint_obs_[idx] = motor->get_motor_pos() * motor_sign_[idx];
+            joint_obs_[joint_num_ + idx] = motor->get_motor_spd() * motor_sign_[idx];
+            joint_torques_[idx] = motor->get_motor_current() * motor_sign_[idx];
+        });
+
+        if (!close_chain_motor_id_.empty()) {
+             std::vector<float> dummy_target(joint_num_, 0.0f);
+             process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, joint_torques_.data(), dummy_target.data(), true);
+        }
+        publish_joint_states();
+    }
+}
+
+void InferenceNode::set_zeros() {
+    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
+        motor->set_motor_zero();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    });
+}
+
+void InferenceNode::clear_errors() {
+    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
+        motor->clear_motor_error();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    });
+}
+
+void InferenceNode::init_motors() {
+    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
+        motor->init_motor();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    });
+    is_init_.store(true);
+}
+
+void InferenceNode::deinit_motors() {
+    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
+        motor->deinit_motor();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    });
+    is_init_.store(false);
+}
+
+void InferenceNode::exec_motors_parallel(std::function<void(std::shared_ptr<MotorDriver>&, int)> cmd_func) {
+    std::unique_lock<std::mutex> lock(motors_mutex_);
+    std::vector<std::function<void()>> tasks;
+    size_t count = 0;
+    
+    for (size_t i = 0; i < motor_interface_.size(); ++i) {
+        size_t num_motors = motor_num_[i];
+        size_t start_idx = count;
+        tasks.push_back([this, start_idx, num_motors, cmd_func]() {
+            for (size_t j = 0; j < num_motors; ++j) {
+                size_t idx = start_idx + j;
+                cmd_func(motors_[idx], idx); 
+            }
+        });
+        count += num_motors;
+    }
+    thread_pool_->run_parallel(tasks);
+}
+
+
+
+void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_in, float* target, bool forward_only) {
+    Eigen::VectorXd q(2), vel(2), tau(2);
+    int idx1 = close_chain_motor_id_[0];
+    int idx2 = close_chain_motor_id_[1];
+
+    q << q_in[idx1], q_in[idx2];
+    vel << vel_in[idx1], vel_in[idx2];
+    tau << tau[idx1], tau_in[idx2];
+
+    ankle_decouple_->get_forwardQVT(q, vel, tau, true);
+    q_in[idx1] = q[0];
+    q_in[idx2] = q[1];
+    vel_in[idx1] = vel[0];
+    vel_in[idx2] = vel[1];
+    tau_in[idx1] = tau[0];
+    tau_in[idx2] = tau[1];
+
+    if (!forward_only) {
+        tau << kp_[idx1] * (q[0] - target[idx1]) + kd_[idx1] * (0.0f - vel[0]),
+               kp_[idx2] * (q[1] - target[idx2]) + kd_[idx2] * (0.0f - vel[1]);
+        ankle_decouple_->get_decoupleQVT(q, vel, tau, true);
+        target[idx1] = tau[0];
+        target[idx2] = tau[1];
+    }
+
+    idx1 = close_chain_motor_id_[2];
+    idx2 = close_chain_motor_id_[3];
+    q << q_in[idx1], q_in[idx2];
+    vel << vel_in[idx1], vel_in[idx2];
+    tau << tau_in[idx1], tau_in[idx2];
+
+    ankle_decouple_->get_forwardQVT(q, vel, tau, false);
+    q_in[idx1] = q[0];
+    q_in[idx2] = q[1];
+    vel_in[idx1] = vel[0];
+    vel_in[idx2] = vel[1];
+    tau_in[idx1] = tau[0];
+    tau_in[idx2] = tau[1];
+
+    if (!forward_only) {
+        tau << kp_[idx1] * (q[0] - target[idx1]) + kd_[idx1] * (0.0f - vel[0]),
+               kp_[idx2] * (q[1] - target[idx2]) + kd_[idx2] * (0.0f - vel[1]);
+        ankle_decouple_->get_decoupleQVT(q, vel, tau, false);
+        target[idx1] = tau[0];
+        target[idx2] = tau[1];
+    }
+}
+
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<InferenceNode>();
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
     executor.add_node(node);
+    RCLCPP_INFO(node->get_logger(), "Press 'A' to initialize/deinitialize motors");
+    RCLCPP_INFO(node->get_logger(), "Press 'X' to reset motors");
     RCLCPP_INFO(node->get_logger(), "Press 'B' to start/pause inference");
+    RCLCPP_INFO(node->get_logger(), "Press 'Y' to switch between joystick and /cmd_vel control");
     executor.spin();
     rclcpp::shutdown();
     return 0;

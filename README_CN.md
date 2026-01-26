@@ -11,8 +11,6 @@
 
 本仓库提供了使用ROS2作为中间件的部署框架，并具有模块化架构，便于无缝定制和扩展。
 
-**维护者**: 刘志浩
-**联系方式**: <ZhihaoLiu_hit@163.com>
 
 **主要特性:**
 
@@ -22,22 +20,48 @@
 
 ## 环境配置
 
-部署代码在香橙派5plus上运行，系统为ubuntu22.04，内核版本为5.10，我们在香橙派5plus上进行部署的环境配置。
+部署代码在Jetson Orin Nano上运行，系统为ubuntu22.04，内核版本为5.15，我们在Jetson Orin Nano上进行部署的环境配置。
 
 首先安装ROS2 humble，参考[ROS官方](https://docs.ros.org/en/humble/Installation.html)进行安装。
 
-部署还依赖ccache fmt spdlog eigen3等库，在上位机中执行指令进行安装：
+部署还依赖ccache fmt spdlog eigen3等库，以及构建工具（ninja-build、build-essential），在上位机中执行指令进行安装：
 
 ```bash
-sudo apt update && sudo apt install -y ccache libfmt-dev libspdlog-dev libeigen3-dev
+sudo apt update && sudo apt install -y \
+    build-essential \
+    ninja-build \
+    ccache \
+    libfmt-dev \
+    libspdlog-dev \
+    libeigen3-dev
 ```
 
-然后安装香橙派5plus的5.10实时内核
+安装Jetson Orin Nano对应版本的[Jetson Linux](https://developer.nvidia.com/embedded/jetson-linux-r3643) 和 [JetPack](https://developer.nvidia.com/embedded/jetpack-sdk-62)
 
 ```bash
 git clone https://github.com/Roboparty/atom01_deploy.git
 cd atom01_deploy
 sudo apt install ./*.deb
+```
+
+**注意**：Jetson Linux提供的系统为可抢占内核（PREEMPT），不是实时内核（PREEMPT_RT）。可抢占内核在多数机器人场景已具备足够的响应性。如需打实时补丁，请参考内核官方 RT Patch 页面：https://www.kernel.org/pub/linux/kernel/projects/rt/
+
+安装完成后，可以通过以下方法检查内核类型：
+
+```bash
+# 方法1：检查内核版本信息（仅作参考）
+uname -a
+# 可抢占内核通常显示 PREEMPT 标识（如：5.15.148-tegra #1 SMP PREEMPT ...）
+# 实时内核通常显示 PREEMPT_RT 标识
+
+# 方法2：检查实时内核标志文件（更可靠）
+cat /sys/kernel/realtime
+# 如果文件存在且内容为 1，则为实时内核（PREEMPT_RT）
+
+# 方法3：检查内核配置
+zcat /proc/config.gz | grep CONFIG_PREEMPT
+# 可抢占内核：CONFIG_PREEMPT=y
+# 实时内核：CONFIG_PREEMPT_RT=y
 ```
 
 接下来为用户授予实时优先级设置权限：
@@ -46,15 +70,34 @@ sudo apt install ./*.deb
 sudo nano /etc/security/limits.conf
 ```
 
-在文件末尾添加以下两行，将 orangepi 替换为你的实际用户名：
+在文件末尾添加以下两行，将 jetson 替换为你的实际用户名：
 
 ```bash
-# Allow user 'orangepi' to set real-time priorities
-orangepi   -   rtprio   98
-orangepi   -   memlock  unlimited
+# Allow user 'jetson' to set real-time priorities
+jetson   -   rtprio   98
+jetson   -   memlock  unlimited
 ```
 
-保存退出后重启香橙派使设置生效。
+
+保存退出后重启Jetson Orin Nano使设置生效。
+
+重启后，可以通过以下方法检查配置是否生效：
+
+```bash
+# 方法1：检查实时优先级限制
+ulimit -r
+# 如果配置生效，应该显示 98（或你设置的值）
+
+# 方法2：检查内存锁定限制
+ulimit -l
+# 如果配置生效，应该显示 unlimited 或 -1
+
+# 方法3：查看当前进程的所有限制（最全面）
+cat /proc/self/limits
+# 查看 Max realtime priority 和 Max locked memory 的值
+```
+
+如果 `ulimit -r` 显示 98 且 `ulimit -l` 显示 unlimited（或 -1），则说明配置已生效。
 
 ## 硬件链接
 
@@ -91,6 +134,20 @@ sudo chmod 666 /dev/ttyUSB0
 ```
 
 ## 软件使用
+
+**故障排除**：如果编译时遇到 `CMake was unable to find a build program corresponding to "Ninja"` 或 `CMAKE_C_COMPILER not set` 错误，请检查构建工具是否正确安装：
+
+```bash
+# 检查 ninja 是否安装
+ninja --version
+
+# 检查编译器是否安装
+gcc --version
+g++ --version
+
+# 如果未安装，请运行依赖安装命令
+sudo apt update && sudo apt install -y build-essential ninja-build
+```
 
 ### IMU
 
@@ -155,12 +212,32 @@ ros2 service call /reset_motors motors/srv/ResetMotors
 
 首先修改参数文件，保证参数正确！！！将训练得到的onnx模型放到models文件夹中。
 
-编译：
+**重要**：`inference` 包依赖于 `motors` 和 `imu` 包，编译前需要先编译这些依赖包。
+
+**方法1：按顺序编译（推荐）**
 
 ```bash
-cd inference
+# 1. 先编译 motors 包
+cd motors
+colcon build --symlink-install --cmake-args -G Ninja
+source install/setup.bash
+
+# 2. 再编译 inference 包
+cd ../inference
 colcon build --symlink-install --cmake-args -G Ninja
 ```
+
+**方法2：从项目根目录一起编译（自动处理依赖顺序）**
+
+```bash
+# 在项目根目录执行
+cd /home/jetson/roboto_deploy
+colcon build --symlink-install --cmake-args -G Ninja --packages-select inference
+# 或者编译所有包
+colcon build --symlink-install --cmake-args -G Ninja
+```
+
+如果遇到 `Could not find a package configuration file provided by "motors"` 错误，说明 `motors` 包还没有被编译，请先编译 `motors` 包。
 
 保证IMU启动、电机启动且正常归零后，启动：
 

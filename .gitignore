@@ -43,13 +43,16 @@ map
 *.out
 *.app
 bin
-build
+build/
 lib
+# Exception: track thirdparty lib directories and .so files
+!**/thirdparty/**/lib/
+!**/thirdparty/**/*.so
 /data/video/
 /data/pic/
 /old_data/pic/
 /corefile
-/install
+install/
 temp
 cmake-build-debug
 .idea
