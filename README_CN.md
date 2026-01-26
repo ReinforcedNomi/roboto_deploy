@@ -214,6 +214,34 @@ ros2 service call /reset_motors motors/srv/ResetMotors
 
 **重要**：`inference` 包依赖于 `motors` 和 `imu` 包，编译前需要先编译这些依赖包。
 
+**第三方库准备**：
+
+`inference` 包需要 ONNX Runtime 和 CNPY 库。这些库位于 `inference/thirdparty/` 目录中。
+
+**ONNX Runtime 库符号链接检查**：
+
+如果编译时遇到 `file format not recognized; treating as linker script` 错误，说明 ONNX Runtime 库的符号链接有问题。需要确保 `libonnxruntime.so` 和 `libonnxruntime.so.1` 是符号链接而不是文本文件：
+
+```bash
+cd inference/thirdparty/onnxruntime-linux-aarch64-1.21.0/lib
+# 检查文件类型
+file libonnxruntime.so libonnxruntime.so.1
+
+# 如果显示 "ASCII text"，需要修复符号链接：
+rm -f libonnxruntime.so libonnxruntime.so.1
+ln -sf libonnxruntime.so.1.21.0 libonnxruntime.so.1
+ln -sf libonnxruntime.so.1 libonnxruntime.so
+
+# 验证符号链接
+ls -lh libonnxruntime.so*
+# 应该显示：
+# libonnxruntime.so -> libonnxruntime.so.1
+# libonnxruntime.so.1 -> libonnxruntime.so.1.21.0
+# libonnxruntime.so.1.21.0 (ELF 二进制文件)
+```
+
+对于 x86_64 平台，同样需要检查 `onnxruntime-linux-x64-1.21.0/lib/` 目录。
+
 **方法1：按顺序编译（推荐）**
 
 ```bash

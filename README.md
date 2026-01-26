@@ -155,6 +155,34 @@ To perform motor reset.
 
 First modify the parameter file to ensure parameters are correct!!! Put the trained ONNX model into the models folder.
 
+**Third-party Libraries**:
+
+The `inference` package requires ONNX Runtime and CNPY libraries. These libraries are located in the `inference/thirdparty/` directory.
+
+**ONNX Runtime Library Symbolic Links Check**:
+
+If you encounter the error `file format not recognized; treating as linker script` during compilation, it means the ONNX Runtime library symbolic links are incorrect. Ensure that `libonnxruntime.so` and `libonnxruntime.so.1` are symbolic links, not text files:
+
+```bash
+cd inference/thirdparty/onnxruntime-linux-aarch64-1.21.0/lib
+# Check file types
+file libonnxruntime.so libonnxruntime.so.1
+
+# If they show "ASCII text", fix the symbolic links:
+rm -f libonnxruntime.so libonnxruntime.so.1
+ln -sf libonnxruntime.so.1.21.0 libonnxruntime.so.1
+ln -sf libonnxruntime.so.1 libonnxruntime.so
+
+# Verify symbolic links
+ls -lh libonnxruntime.so*
+# Should show:
+# libonnxruntime.so -> libonnxruntime.so.1
+# libonnxruntime.so.1 -> libonnxruntime.so.1.21.0
+# libonnxruntime.so.1.21.0 (ELF binary file)
+```
+
+For x86_64 platform, also check the `onnxruntime-linux-x64-1.21.0/lib/` directory.
+
 Compile:
 
 ```bash
