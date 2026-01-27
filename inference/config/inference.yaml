@@ -24,7 +24,7 @@ inference_node:
         motor_max_speed: 10.0      # POS 模式下的最大速度 (rad/s)
         # Execution provider: "cpu", "cuda", or "tensorrt"
         # For Jetson devices, "tensorrt" is recommended for best performance
-        execution_provider: "tensorrt"
+        execution_provider: "cpu"
         # GPU device ID (only used for CUDA/TensorRT)
         gpu_device_id: 0
         # TensorRT specific settings (only used when execution_provider is "tensorrt")
