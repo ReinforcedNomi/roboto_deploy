@@ -1,0 +1,40 @@
+# ============================================
+# Twist Mux 配置文件
+# 用于多个速度命令源的仲裁
+# ============================================
+
+twist_mux:
+  ros__parameters:
+    # 输出话题
+    cmd_vel_out: "/cmd_vel_mux"
+    
+    # 发布频率 (Hz)
+    publish_stamped_twist: false
+    publish_rate: 50.0
+    
+    # 输入源配置（优先级从高到低）
+    topics:
+      # 1. 键盘控制 - 最高优先级
+      keyboard:
+        topic: "/cmd_vel_keyboard"
+        timeout: 0.5  # 0.5秒无数据则失效
+        priority: 100
+        
+      # 2. 手柄控制 - 中优先级
+      joystick:
+        topic: "/cmd_vel_joy"
+        timeout: 0.5  # 0.5秒无数据则失效
+        priority: 90
+        
+      # 3. 自主控制 - 低优先级
+      autonomous:
+        topic: "/cmd_vel_auto"
+        timeout: 1.0  # 1秒无数据则失效
+        priority: 10
+    
+    # 锁定配置（紧急停止等）
+    locks:
+      emergency_stop:
+        topic: "/emergency_stop"
+        timeout: 0.0  # 0表示一直锁定直到收到解锁消息
+        priority: 255  # 最高优先级锁定

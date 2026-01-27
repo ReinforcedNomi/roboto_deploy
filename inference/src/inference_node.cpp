@@ -1,4 +1,9 @@
 #include "inference_node.hpp"
+#include <cstddef>  // for SIZE_MAX
+#include <climits>  // for SIZE_MAX (fallback)
+#include <termios.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 void InferenceNode::setup_model(std::unique_ptr<ModelContext>& ctx, std::string model_path, int input_size){
     if (!ctx) {
@@ -7,9 +12,51 @@ void InferenceNode::setup_model(std::unique_ptr<ModelContext>& ctx, std::string 
 
     Ort::SessionOptions session_options;
     session_options.DisablePerSessionThreads();
-    session_options.EnableCpuMemArena();
-    session_options.EnableMemPattern();
     session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    
+    // Configure execution provider based on configuration
+    if (execution_provider_ == "cuda") {
+        try {
+            OrtCUDAProviderOptions cuda_options{};
+            cuda_options.device_id = gpu_device_id_;
+            cuda_options.arena_extend_strategy = 0;
+            cuda_options.gpu_mem_limit = SIZE_MAX;
+            cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
+            cuda_options.do_copy_in_default_stream = 1;
+            session_options.AppendExecutionProvider_CUDA(cuda_options);
+            RCLCPP_INFO(this->get_logger(), "Using CUDA execution provider on device %d", gpu_device_id_);
+        } catch (const std::exception& e) {
+            RCLCPP_WARN(this->get_logger(), "Failed to enable CUDA execution provider: %s", e.what());
+            RCLCPP_WARN(this->get_logger(), "CUDA provider may require additional libraries. Falling back to CPU.");
+            session_options.EnableCpuMemArena();
+            session_options.EnableMemPattern();
+        }
+    } else if (execution_provider_ == "tensorrt") {
+        try {
+            OrtTensorRTProviderOptions trt_options{};
+            trt_options.device_id = gpu_device_id_;
+            trt_options.trt_max_workspace_size = trt_max_workspace_size_;
+            trt_options.trt_fp16_enable = trt_fp16_enable_ ? 1 : 0;
+            trt_options.trt_int8_enable = 0;
+            trt_options.trt_max_partition_iterations = 1000;
+            trt_options.trt_min_subgraph_size = 1;
+            trt_options.has_user_compute_stream = 0;
+            trt_options.user_compute_stream = nullptr;
+            session_options.AppendExecutionProvider_TensorRT(trt_options);
+            RCLCPP_INFO(this->get_logger(), "Using TensorRT execution provider on device %d (FP16: %s, workspace: %.2f GB)", 
+                       gpu_device_id_, trt_fp16_enable_ ? "enabled" : "disabled",
+                       trt_max_workspace_size_ / (1024.0 * 1024.0 * 1024.0));
+        } catch (const std::exception& e) {
+            RCLCPP_WARN(this->get_logger(), "Failed to enable TensorRT execution provider: %s. Falling back to CPU.", e.what());
+            session_options.EnableCpuMemArena();
+            session_options.EnableMemPattern();
+        }
+    } else {
+        // Default to CPU
+        session_options.EnableCpuMemArena();
+        session_options.EnableMemPattern();
+        RCLCPP_INFO(this->get_logger(), "Using CPU execution provider");
+    }
     
     ctx->session = std::make_unique<Ort::Session>(*env_, model_path.c_str(), session_options);
     
@@ -45,6 +92,7 @@ void InferenceNode::setup_model(std::unique_ptr<ModelContext>& ctx, std::string 
         ctx->output_names_raw[i] = ctx->output_names[i].c_str();
     }
 
+    // Use CPU memory for tensors (data will be copied to GPU if needed)
     ctx->memory_info = std::make_unique<Ort::MemoryInfo>(Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU));
     
     ctx->input_tensor = std::make_unique<Ort::Value>(Ort::Value::CreateTensor<float>(
@@ -119,33 +167,83 @@ void InferenceNode::apply_action() {
         }
     }
 
-    {
-        std::unique_lock<std::mutex> lock(joint_mutex_);
-        std::vector<std::function<void()>> tasks;
-        size_t count = 0;
-        exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int idx) {
-            joint_obs_[idx] = motor->get_motor_pos() * motor_sign_[idx];
-            joint_obs_[joint_num_ + idx] = motor->get_motor_spd() * motor_sign_[idx];
-            joint_torques_[idx] = motor->get_motor_current() * motor_sign_[idx];
-            if (motor->get_response_count() > offline_threshold_) {
-                RCLCPP_FATAL(this->get_logger(), "Motor ID %d is offline! Shutting down...", idx);
-                rclcpp::shutdown();
+    // 根据模式选择电机访问方式
+    if (use_ros_topics_) {
+        // ROS 接口模式：
+        // 1. 电机状态已在 sensor_joint_state_callback 中更新到 joint_obs_
+        // 2. 发布控制命令到 ROS 话题
+        
+        {
+            std::unique_lock<std::mutex> lock(motor_mutex_);
+            // joint_obs_ 和 joint_torques_ 已在回调中更新
+            
+            if (!close_chain_motor_id_.empty()){
+                process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, 
+                                  joint_torques_.data(), motor_target.data(), false);
             }
+        }
+        
+        // 发布控制命令
+        auto cmd_msg = sensor_msgs::msg::JointState();
+        cmd_msg.header.stamp = this->now();
+        for (size_t i = 0; i < joint_num_; i++) {
+            cmd_msg.name.push_back("joint_" + std::to_string(i + 1));
+            cmd_msg.position.push_back(motor_target[i]);
+        }
+        joint_command_publisher_->publish(cmd_msg);
+        
+    } else {
+        // 直接硬件访问模式（原有逻辑）
+        {
+            std::unique_lock<std::mutex> lock(joint_mutex_);
+            std::vector<std::function<void()>> tasks;
+            size_t count = 0;
+            exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int idx) {
+                joint_obs_[idx] = motor->get_motor_pos() * motor_sign_[idx];
+                joint_obs_[joint_num_ + idx] = motor->get_motor_spd() * motor_sign_[idx];
+                joint_torques_[idx] = motor->get_motor_current() * motor_sign_[idx];
+                if (motor->get_response_count() > offline_threshold_) {
+                    RCLCPP_FATAL(this->get_logger(), "Motor ID %d is offline! Shutting down...", idx);
+                    rclcpp::shutdown();
+                }
+            });
+
+            if (!close_chain_motor_id_.empty()){
+                process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, 
+                                  joint_torques_.data(), motor_target.data(), false);
+            }
+            
+            // 直接硬件模式：读取后立即发布（数据更及时）
+            publish_joint_states();
+        }
+
+        // 根据配置的控制模式发送命令
+        exec_motors_parallel([this, &motor_target](std::shared_ptr<MotorDriver>& motor, int idx) {
+            bool is_close_chain = std::find(close_chain_motor_id_.begin(), close_chain_motor_id_.end(), idx) 
+                                != close_chain_motor_id_.end();
+            
+            if (motor_control_mode_ == "MIT") {
+                // MIT 阻抗控制模式（默认）
+                if (!is_close_chain) {
+                    motor->motor_mit_cmd(motor_target[idx] * motor_sign_[idx], 0.0f, kp_[idx], kd_[idx], 0.0f);
+                } else {
+                    motor->motor_mit_cmd(0.0f, 0.0f, 0.0f, 0.0f, motor_target[idx] * motor_sign_[idx]);
+                }
+            } else if (motor_control_mode_ == "POS") {
+                // 位置控制模式
+                motor->motor_pos_cmd(motor_target[idx] * motor_sign_[idx], motor_max_speed_, false);
+            } else if (motor_control_mode_ == "SPD") {
+                // 速度控制模式（不常用）
+                motor->motor_spd_cmd(motor_target[idx] * motor_sign_[idx]);
+            } else {
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                    "Unknown motor_control_mode: %s, using MIT mode", motor_control_mode_.c_str());
+                motor->motor_mit_cmd(motor_target[idx] * motor_sign_[idx], 0.0f, kp_[idx], kd_[idx], 0.0f);
+            }
+            
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
         });
-
-        if (!close_chain_motor_id_.empty()){
-            process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, joint_torques_.data(), motor_target.data(), false);
-        }
     }
-
-    exec_motors_parallel([this, &motor_target](std::shared_ptr<MotorDriver>& motor, int idx) {
-        if (std::find(close_chain_motor_id_.begin(), close_chain_motor_id_.end(), idx) == close_chain_motor_id_.end()){
-            motor->motor_mit_cmd(motor_target[idx] * motor_sign_[idx], 0.0f, kp_[idx], kd_[idx], 0.0f);
-        } else {
-            motor->motor_mit_cmd(0.0f, 0.0f, 0.0f, 0.0f, motor_target[idx] * motor_sign_[idx]);
-        }
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
-    });
 }
 
 void InferenceNode::inference() {
@@ -177,26 +275,42 @@ void InferenceNode::inference() {
             offset += joint_num_ * 2;
         }
 
-        ang_vel_ = imu_->get_ang_vel();
-        for (int i = 0; i < 3; i++) {
-            obs_[i + offset] = ang_vel_[i] * obs_scales_ang_vel_;
-        }
-        offset += 3;
-        quat_ = imu_->get_quat();
-        Eigen::Quaternionf q_b2w(quat_[0], quat_[1], quat_[2], quat_[3]);
-        Eigen::Vector3f gravity_w(0.0f, 0.0f, -1.0f);
-        Eigen::Quaternionf q_w2b = q_b2w.inverse();
-        Eigen::Vector3f gravity_b = q_w2b * gravity_w;
-        if (gravity_b.z() > gravity_z_upper_){
-            RCLCPP_FATAL(this->get_logger(), "Robot fell down! Shutting down...");
-            rclcpp::shutdown();
-            return;
-        }
-        obs_[0 + offset] = gravity_b.x() * obs_scales_gravity_b_;
-        obs_[1 + offset] = gravity_b.y() * obs_scales_gravity_b_;
-        obs_[2 + offset] = gravity_b.z() * obs_scales_gravity_b_;
-        offset += 3;
-        publish_imu();
+        // 读取并处理 IMU 数据（根据模式选择数据来源）
+        {
+            // 在整个读取和处理期间持有锁（ROS 模式）或不需要锁（直接硬件模式）
+            std::unique_lock<std::mutex> lock(imu_mutex_, std::defer_lock);
+            
+            if (use_ros_topics_) {
+                // ROS 接口模式：需要加锁保护 ang_vel_ 和 quat_
+                lock.lock();
+                // ang_vel_ 和 quat_ 已在 sensor_imu_callback 中更新
+                // ROS 模式下不需要发布，imu_node 已经发布了
+            } else {
+                // 直接硬件访问模式：读取硬件数据并发布（不需要锁）
+                ang_vel_ = imu_->get_ang_vel();
+                quat_ = imu_->get_quat();
+                publish_imu();  // 直接硬件模式下需要发布 IMU 数据
+            }
+            
+            // 处理 IMU 数据（两种模式共用，ROS 模式下在锁保护中）
+            for (int i = 0; i < 3; i++) {
+                obs_[i + offset] = ang_vel_[i] * obs_scales_ang_vel_;
+            }
+            offset += 3;
+            Eigen::Quaternionf q_b2w(quat_[0], quat_[1], quat_[2], quat_[3]);
+            Eigen::Vector3f gravity_w(0.0f, 0.0f, -1.0f);
+            Eigen::Quaternionf q_w2b = q_b2w.inverse();
+            Eigen::Vector3f gravity_b = q_w2b * gravity_w;
+            if (gravity_b.z() > gravity_z_upper_){
+                RCLCPP_FATAL(this->get_logger(), "Robot fell down! Shutting down...");
+                rclcpp::shutdown();
+                return;
+            }
+            obs_[0 + offset] = gravity_b.x() * obs_scales_gravity_b_;
+            obs_[1 + offset] = gravity_b.y() * obs_scales_gravity_b_;
+            obs_[2 + offset] = gravity_b.z() * obs_scales_gravity_b_;
+            offset += 3;
+        } // ← ROS 模式下在这里解锁
 
         if (!is_beyondmimic_.load()){
             std::unique_lock<std::mutex> lock(cmd_mutex_);
@@ -212,7 +326,6 @@ void InferenceNode::inference() {
                 obs_[offset + i] = joint_obs_[usd2urdf_[i]] * obs_scales_dof_pos_;
                 obs_[offset + joint_num_ + i] = joint_obs_[joint_num_ + usd2urdf_[i]] * obs_scales_dof_vel_;
             }
-            publish_joint_states();
         }
         offset += joint_num_ * 2;
 
@@ -252,9 +365,28 @@ void InferenceNode::inference() {
             }
         }
 
+        // Measure inference time
+        if (enable_profiling_) {
+            profiler::timePointStart("inference_run");
+        }
+        
         active_ctx_->session->Run(Ort::RunOptions{nullptr}, 
             active_ctx_->input_names_raw.data(), active_ctx_->input_tensor.get(), active_ctx_->num_inputs,
             active_ctx_->output_names_raw.data(), active_ctx_->output_tensor.get(), active_ctx_->num_outputs);
+        
+        if (enable_profiling_) {
+            profiler::timePointEnd("inference_run");
+            
+            // Auto print profiling stats at specified interval
+            if (profiling_print_interval_ > 0) {
+                static int inference_count = 0;
+                inference_count++;
+                if (inference_count >= profiling_print_interval_) {
+                    profiler::timeProfilerPrint("Inference Performance Statistics");
+                    inference_count = 0;
+                }
+            }
+        }
         
         {
             std::unique_lock<std::mutex> lock(act_mutex_);
@@ -419,16 +551,122 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
     }
 }
 
+void InferenceNode::keyboard_input_thread() {
+    // 检查 stdin 是否是终端
+    if (!isatty(STDIN_FILENO)) {
+        RCLCPP_WARN(this->get_logger(), "Keyboard input: stdin is not a terminal (running in background?)");
+        RCLCPP_WARN(this->get_logger(), "Keyboard control disabled. Use ROS services instead:");
+        RCLCPP_WARN(this->get_logger(), "  ros2 service call /init_motors std_srvs/srv/Trigger");
+        return;
+    }
+    
+    // 设置终端为非缓冲模式
+    struct termios oldt, newt;
+    if (tcgetattr(STDIN_FILENO, &oldt) != 0) {
+        RCLCPP_ERROR(this->get_logger(), "Failed to get terminal attributes");
+        return;
+    }
+    
+    newt = oldt;
+    newt.c_lflag &= ~(ICANON | ECHO);  // 禁用规范模式和回显
+    newt.c_cc[VMIN] = 0;   // 非阻塞读取
+    newt.c_cc[VTIME] = 0;  // 不等待
+    
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &newt) != 0) {
+        RCLCPP_ERROR(this->get_logger(), "Failed to set terminal attributes");
+        return;
+    }
+    
+    RCLCPP_INFO(this->get_logger(), "Keyboard input thread started");
+    RCLCPP_INFO(this->get_logger(), "  Press keys in this terminal:");
+    RCLCPP_INFO(this->get_logger(), "  A - Initialize/Deinitialize motors");
+    RCLCPP_INFO(this->get_logger(), "  X - Reset motors");
+    RCLCPP_INFO(this->get_logger(), "  B - Start/Pause inference");
+    RCLCPP_INFO(this->get_logger(), "  Y - Switch between joystick and /cmd_vel control");
+    RCLCPP_INFO(this->get_logger(), "  Q - Quit");
+    
+    while (keyboard_thread_running_.load() && rclcpp::ok()) {
+        char c;
+        ssize_t n = read(STDIN_FILENO, &c, 1);
+        
+        if (n > 0) {
+            // 转换为大写
+            c = toupper(c);
+            
+            // 调试输出
+            RCLCPP_DEBUG(this->get_logger(), "Key pressed: '%c' (0x%02X)", c, (unsigned char)c);
+            
+            switch (c) {
+                case 'A':
+                    if (is_init_.load()) {
+                        deinit_motors();
+                        RCLCPP_INFO(this->get_logger(), "[Keyboard] Motors deinitialized");
+                    } else {
+                        init_motors();
+                        RCLCPP_INFO(this->get_logger(), "[Keyboard] Motors initialized");
+                    }
+                    break;
+                    
+                case 'X':
+                    if (!is_init_.load()) {
+                        RCLCPP_WARN(this->get_logger(), "[Keyboard] Motors are not initialized!");
+                    } else {
+                        reset_motors();
+                        RCLCPP_INFO(this->get_logger(), "[Keyboard] Motors reset");
+                    }
+                    break;
+                    
+                case 'B':
+                    is_running_.store(!is_running_.load());
+                    RCLCPP_INFO(this->get_logger(), "[Keyboard] Inference %s", 
+                               is_running_.load() ? "started" : "paused");
+                    break;
+                    
+                case 'Y':
+                    is_joy_control_.store(!is_joy_control_.load());
+                    RCLCPP_INFO(this->get_logger(), "[Keyboard] Control mode: %s", 
+                               is_joy_control_.load() ? "Joystick" : "/cmd_vel");
+                    break;
+                    
+                case 'Q':
+                    RCLCPP_INFO(this->get_logger(), "[Keyboard] Quit requested");
+                    rclcpp::shutdown();
+                    keyboard_thread_running_.store(false);
+                    break;
+                    
+                default:
+                    // 忽略其他按键
+                    break;
+            }
+        }
+        
+        // 短暂休眠以避免 CPU 占用过高
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    
+    // 恢复终端设置
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    RCLCPP_INFO(this->get_logger(), "Keyboard input thread stopped");
+}
+
 int main(int argc, char **argv) {
     rclcpp::init(argc, argv);
     auto node = std::make_shared<InferenceNode>();
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
     executor.add_node(node);
-    RCLCPP_INFO(node->get_logger(), "Press 'A' to initialize/deinitialize motors");
-    RCLCPP_INFO(node->get_logger(), "Press 'X' to reset motors");
-    RCLCPP_INFO(node->get_logger(), "Press 'B' to start/pause inference");
-    RCLCPP_INFO(node->get_logger(), "Press 'Y' to switch between joystick and /cmd_vel control");
+    
+    // 启动键盘输入线程
+    std::thread keyboard_thread(&InferenceNode::keyboard_input_thread, node.get());
+    
+    // 运行 ROS 执行器
     executor.spin();
+    
+    // 等待键盘线程结束
+    node->keyboard_thread_running_.store(false);
+    if (keyboard_thread.joinable()) {
+        keyboard_thread.join();
+    }
+    
     rclcpp::shutdown();
     return 0;
 }

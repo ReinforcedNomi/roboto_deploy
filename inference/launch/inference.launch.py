@@ -14,12 +14,17 @@ def generate_launch_description():
         os.path.join(
             get_package_share_directory("inference"),
             "config",
-            "motors.yaml",
+            "robot.yaml",
         ),
         os.path.join(
-            get_package_share_directory("inference"),
+            get_package_share_directory("imu"),
             "config",
             "imu.yaml",
+        ),
+        os.path.join(
+            get_package_share_directory("motors"),
+            "config",
+            "motors.yaml",
         ),
     ]
 

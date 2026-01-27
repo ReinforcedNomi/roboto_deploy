@@ -25,6 +25,7 @@
 #include "motor_driver.hpp"
 #include "imu_driver.hpp"
 #include <std_srvs/srv/trigger.hpp>
+#include "../../profiler/time_profiler.hpp"
 
 class InferenceNode : public rclcpp::Node {
    public:
@@ -58,8 +59,35 @@ class InferenceNode : public rclcpp::Node {
             }
         }
 
-        setup_motors();
-        setup_imu();
+        // 根据配置选择硬件访问方式
+        if (!use_ros_topics_) {
+            // 直接硬件访问模式：初始化驱动
+            RCLCPP_WARN(this->get_logger(), "===========================================");
+            RCLCPP_WARN(this->get_logger(), "Running in DIRECT HARDWARE ACCESS mode");
+            RCLCPP_WARN(this->get_logger(), "Make sure imu_node and motors_node are NOT running!");
+            RCLCPP_WARN(this->get_logger(), "Hardware resources (CAN) will be accessed directly.");
+            RCLCPP_WARN(this->get_logger(), "===========================================");
+            
+            try {
+                setup_motors();
+                setup_imu();
+                RCLCPP_INFO(this->get_logger(), "Hardware drivers initialized successfully (direct access mode)");
+            } catch (const std::exception& e) {
+                RCLCPP_FATAL(this->get_logger(), "Failed to initialize hardware: %s", e.what());
+                RCLCPP_FATAL(this->get_logger(), "This may happen if bridge nodes are already running.");
+                RCLCPP_FATAL(this->get_logger(), "Please check: ros2 node list");
+                throw;
+            }
+        } else {
+            // ROS 接口模式：不初始化硬件驱动
+            RCLCPP_WARN(this->get_logger(), "===========================================");
+            RCLCPP_WARN(this->get_logger(), "Running in ROS TOPICS mode");
+            RCLCPP_WARN(this->get_logger(), "Make sure imu_node and motors_node are running!");
+            RCLCPP_WARN(this->get_logger(), "Expecting data from: %s, %s", 
+                       sensor_imu_topic_.c_str(), sensor_joint_state_topic_.c_str());
+            RCLCPP_WARN(this->get_logger(), "===========================================");
+            RCLCPP_INFO(this->get_logger(), "Skip hardware driver initialization (ROS topics mode)");
+        }
 
         ankle_decouple_ = std::make_shared<Decouple>();
 
@@ -94,12 +122,28 @@ class InferenceNode : public rclcpp::Node {
         joint_state_subscription_ = this->create_subscription<sensor_msgs::msg::JointState>(
             "/joint_ref_states", sensor_data_qos,
             std::bind(&InferenceNode::subs_joint_state_callback, this, std::placeholders::_1));
+        // 使用配置的话题名称（两种模式都统一使用配置）
         action_publisher_ =
-            this->create_publisher<sensor_msgs::msg::JointState>("/action", control_command_qos);
+            this->create_publisher<sensor_msgs::msg::JointState>(action_topic_, control_command_qos);
         imu_publisher_ =
-            this->create_publisher<sensor_msgs::msg::Imu>("/imu", control_command_qos);
+            this->create_publisher<sensor_msgs::msg::Imu>(sensor_imu_topic_, control_command_qos);
         joint_state_publisher_ =
-            this->create_publisher<sensor_msgs::msg::JointState>("/joint_states", control_command_qos);
+            this->create_publisher<sensor_msgs::msg::JointState>(sensor_joint_state_topic_, control_command_qos);
+        
+        // ROS 接口模式：创建传感器数据订阅器和命令发布器
+        if (use_ros_topics_) {
+            sensor_imu_subscription_ = this->create_subscription<sensor_msgs::msg::Imu>(
+                sensor_imu_topic_, sensor_data_qos,
+                std::bind(&InferenceNode::sensor_imu_callback, this, std::placeholders::_1));
+            sensor_joint_state_subscription_ = this->create_subscription<sensor_msgs::msg::JointState>(
+                sensor_joint_state_topic_, sensor_data_qos,
+                std::bind(&InferenceNode::sensor_joint_state_callback, this, std::placeholders::_1));
+            joint_command_publisher_ = this->create_publisher<sensor_msgs::msg::JointState>(
+                joint_command_topic_, control_command_qos);
+            RCLCPP_INFO(this->get_logger(), "ROS topic interfaces created (subscribed to %s and %s)", 
+                       sensor_imu_topic_.c_str(), sensor_joint_state_topic_.c_str());
+        }
+        
         inference_thread_ = std::thread(&InferenceNode::inference, this);
         timer_pub_ = this->create_wall_timer(std::chrono::milliseconds((int)(dt_ * 1000)),
                                              std::bind(&InferenceNode::apply_action, this));
@@ -146,6 +190,11 @@ class InferenceNode : public rclcpp::Node {
         size_t num_inputs;
         size_t num_outputs;
     };
+    
+    // 键盘输入线程（公开访问，供 main 函数使用）
+    void keyboard_input_thread();
+    std::atomic<bool> keyboard_thread_running_{true};
+    
    private:
     int offline_threshold_ = 10;
     std::atomic<bool> is_init_{false}, is_running_{false}, is_joy_control_{true}, is_interrupt_{false}, is_beyondmimic_{false};
@@ -165,10 +214,17 @@ class InferenceNode : public rclcpp::Node {
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr action_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_publisher_;
+    
+    // ROS 接口模式的订阅器和发布器
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sensor_imu_subscription_;
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sensor_joint_state_subscription_;
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_command_publisher_;
     rclcpp::TimerBase::SharedPtr timer_pub_;
     std::thread inference_thread_;
     float act_alpha_, gyro_alpha_, angle_alpha_;
     float dt_;
+    std::string motor_control_mode_;
+    float motor_max_speed_;
     float obs_scales_lin_vel_, obs_scales_ang_vel_, obs_scales_dof_pos_, obs_scales_dof_vel_,
         obs_scales_gravity_b_, clip_observations_;
     float action_scale_, clip_actions_;
@@ -179,6 +235,23 @@ class InferenceNode : public rclcpp::Node {
     int master_id_offset_, imu_id_, baudrate_;
     bool is_first_frame_;
     float gravity_z_upper_;
+    // Execution provider configuration
+    std::string execution_provider_;  // "cpu", "cuda", or "tensorrt"
+    int gpu_device_id_;               // GPU device ID (default: 0)
+    size_t trt_max_workspace_size_;   // TensorRT max workspace size in bytes (default: 2GB)
+    bool trt_fp16_enable_;            // Enable TensorRT FP16 precision
+    // Performance profiling configuration
+    bool enable_profiling_ = false;           // Enable time profiling for inference
+    int profiling_print_interval_ = 0;   // Print profiling stats every N inference calls (0 = disable auto print)
+    
+    // ROS 接口模式配置
+    bool use_ros_topics_ = false;             // Use ROS topics for data (true) or direct hardware access (false)
+    std::string sensor_imu_topic_;            // IMU 数据话题（订阅或发布）
+    std::string sensor_joint_state_topic_;    // 关节状态话题（订阅或发布）
+    std::string action_topic_;                // 神经网络动作输出话题
+    std::string joint_command_topic_;         // 电机命令发布话题（仅 ROS 模式）
+    std::mutex imu_mutex_;                    // IMU 数据互斥锁
+    std::mutex motor_mutex_;                  // 电机数据互斥锁（注意：已有 joint_mutex_，这里用于 ROS 回调）
     int last_button0_ = 0, last_button1_ = 0, last_button2_ = 0, last_button3_ = 0, last_button4_ = 0;
     std::shared_ptr<MotionLoader> motion_loader_;
     size_t motion_frame_ = 0;
@@ -198,6 +271,10 @@ class InferenceNode : public rclcpp::Node {
     void subs_cmd_callback(const std::shared_ptr<geometry_msgs::msg::Twist> msg);
     void subs_elevation_callback(const std::shared_ptr<std_msgs::msg::Float32MultiArray> msg);
     void subs_joint_state_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg);
+    
+    // ROS 接口模式的回调函数
+    void sensor_imu_callback(const std::shared_ptr<sensor_msgs::msg::Imu> msg);
+    void sensor_joint_state_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg);
     void apply_action();
     void inference();
     void reset();

@@ -18,3 +18,39 @@ inference_node:
         clip_observations: 100.0
         action_scale: 0.25
         clip_actions: 100.0
+        
+        # 电机控制模式配置
+        motor_control_mode: "MIT"  # 可选: "MIT", "POS", "SPD"
+        motor_max_speed: 10.0      # POS 模式下的最大速度 (rad/s)
+        # Execution provider: "cpu", "cuda", or "tensorrt"
+        # For Jetson devices, "tensorrt" is recommended for best performance
+        execution_provider: "tensorrt"
+        # GPU device ID (only used for CUDA/TensorRT)
+        gpu_device_id: 0
+        # TensorRT specific settings (only used when execution_provider is "tensorrt")
+        trt_max_workspace_size: 2147483648  # 2GB in bytes
+        trt_fp16_enable: true  # Enable FP16 precision for TensorRT (recommended for Jetson)
+        
+        # Performance profiling configuration
+        # Enable time profiling for inference (measures inference_run time)
+        enable_profiling: true
+        # Print profiling statistics every N inference calls (0 = disable auto print)
+        # Set to 1000 to print stats every 1000 inference calls
+        profiling_print_interval: 1
+        
+        # Data source configuration
+        # Use ROS topics for sensor data and motor control (true) or direct hardware access (false)
+        use_ros_topics: false
+        # ROS topic names (统一配置，两种模式都使用)
+        # 这些话题名称在两种模式下都会使用：
+        # - 硬件模式：inference_node 读硬件后发布到这些话题（供外部监控）
+        # - ROS 模式：inference_node 订阅这些话题获取数据（由 imu_node/motors_node 发布）
+        sensor_imu_topic: "/imu"
+        sensor_joint_state_topic: "/joint_states"
+        action_topic: "/action"                    # 神经网络输出的原始动作
+        joint_command_topic: "/joint_command"      # ROS 模式下的关节命令输出
+        
+        # 默认控制模式
+        # "joy": 使用手柄控制（需要手柄硬件 /dev/input/js0）
+        # "cmd_vel": 使用 /cmd_vel 话题控制（支持 twist_mux 多源仲裁，推荐用于遥控）
+        default_control_mode: "cmd_vel"

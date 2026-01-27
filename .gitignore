@@ -48,6 +48,8 @@ lib
 # Exception: track thirdparty lib directories and .so files
 !**/thirdparty/**/lib/
 !**/thirdparty/**/*.so
+# Exclude large CUDA provider library (too large for git)
+**/thirdparty/**/lib/libonnxruntime_providers_cuda.so
 /data/video/
 /data/pic/
 /old_data/pic/

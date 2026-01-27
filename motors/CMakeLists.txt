@@ -17,6 +17,9 @@ find_package(fmt REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
 find_package(pybind11 REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 
 set(PUBLIC_DEPENDENCIES
     fmt::fmt spdlog::spdlog ${Boost_LIBRARIES} pthread Eigen3::Eigen)
@@ -65,6 +68,26 @@ install(TARGETS motors_py
   RUNTIME DESTINATION bin
 )
 
+# Build Motor Bridge Node
+add_executable(motors_node src/motors_node.cpp)
+target_include_directories(motors_node
+  PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(motors_node PUBLIC motors ${PUBLIC_DEPENDENCIES})
+ament_target_dependencies(motors_node PUBLIC rclcpp sensor_msgs std_srvs)
+
+install(TARGETS motors_node
+  RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
+# Install launch and config files
+install(DIRECTORY launch config
+  DESTINATION share/${PROJECT_NAME}
+  OPTIONAL
+)
 
 ament_export_libraries(motors)
 ament_export_include_directories(include)

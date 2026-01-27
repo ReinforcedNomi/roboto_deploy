@@ -1,0 +1,18 @@
+# ============================================
+# IMU 硬件配置（统一配置）
+# 使用 /** 通配符命名空间，所有节点都能读取
+# imu_node 和 inference_node 使用统一的参数名
+# ============================================
+/**:
+    ros__parameters:
+        # 基础 IMU 配置
+        imu_id: 8
+        imu_type: "HIPNUC"
+        baudrate: 921600
+        imu_interface_type: "serial"
+        imu_interface: "/dev/ttyUSB0"
+        
+        # 发布配置（多进程模式使用）
+        publish_rate: 1000.0
+        topic_name: "/imu"
+

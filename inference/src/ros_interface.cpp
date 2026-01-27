@@ -28,6 +28,10 @@ void InferenceNode::load_config() {
     this->declare_parameter<float>("clip_observations", 100.0);
     this->declare_parameter<float>("action_scale", 0.3);
     this->declare_parameter<float>("clip_actions", 18.0);
+    this->declare_parameter<std::string>("motor_control_mode", "MIT");
+    this->declare_parameter<float>("motor_max_speed", 10.0);
+    
+    this->declare_parameter<std::string>("action_topic", "/action");
 
     this->declare_parameter<std::vector<double>>("clip_cmd", std::vector<double>{});
     this->declare_parameter<std::vector<double>>("kp", std::vector<double>{});
@@ -53,6 +57,23 @@ void InferenceNode::load_config() {
     this->declare_parameter<std::string>("imu_interface", "");
     this->declare_parameter<int>("baudrate", 0);
 
+    // Execution provider parameters
+    this->declare_parameter<std::string>("execution_provider", "cpu");  // "cpu", "cuda", or "tensorrt"
+    this->declare_parameter<int>("gpu_device_id", 0);
+    this->declare_parameter<int64_t>("trt_max_workspace_size", 2147483648L);  // 2GB default
+    this->declare_parameter<bool>("trt_fp16_enable", true);
+    // Performance profiling parameters
+    this->declare_parameter<bool>("enable_profiling", false);  // Enable time profiling for inference
+    this->declare_parameter<int>("profiling_print_interval", 0);  // Print stats every N calls (0 = disable auto print)
+    
+    // ROS 接口模式参数
+    this->declare_parameter<bool>("use_ros_topics", false);  // Use ROS topics instead of direct hardware access
+    this->declare_parameter<std::string>("sensor_imu_topic", "/imu");
+    this->declare_parameter<std::string>("sensor_joint_state_topic", "/joint_states");
+    this->declare_parameter<std::string>("joint_command_topic", "/joint_command");
+    
+    // 默认控制模式参数
+    this->declare_parameter<std::string>("default_control_mode", "cmd_vel");  // "joy" or "cmd_vel"
 
     this->get_parameter("model_name", model_name_);
     this->get_parameter("motion_name", motion_name_);
@@ -81,6 +102,10 @@ void InferenceNode::load_config() {
     this->get_parameter("clip_observations", clip_observations_);
     this->get_parameter("action_scale", action_scale_);
     this->get_parameter("clip_actions", clip_actions_);
+    this->get_parameter("motor_control_mode", motor_control_mode_);
+    this->get_parameter("motor_max_speed", motor_max_speed_);
+    
+    this->get_parameter("action_topic", action_topic_);
 
     this->get_parameter("clip_cmd", clip_cmd_);
     this->get_parameter("kp", kp_);
@@ -105,6 +130,35 @@ void InferenceNode::load_config() {
     this->get_parameter("imu_interface_type", imu_interface_type_);
     this->get_parameter("imu_interface", imu_interface_);
     this->get_parameter("baudrate", baudrate_);
+
+    // Get execution provider parameters
+    this->get_parameter("execution_provider", execution_provider_);
+    this->get_parameter("gpu_device_id", gpu_device_id_);
+    int64_t trt_max_workspace_size_int64;
+    this->get_parameter("trt_max_workspace_size", trt_max_workspace_size_int64);
+    trt_max_workspace_size_ = static_cast<size_t>(trt_max_workspace_size_int64);
+    this->get_parameter("trt_fp16_enable", trt_fp16_enable_);
+    this->get_parameter("enable_profiling", enable_profiling_);
+    this->get_parameter("profiling_print_interval", profiling_print_interval_);
+    // Get ROS interface mode parameters
+    this->get_parameter("use_ros_topics", use_ros_topics_);
+    this->get_parameter("sensor_imu_topic", sensor_imu_topic_);
+    this->get_parameter("sensor_joint_state_topic", sensor_joint_state_topic_);
+    this->get_parameter("joint_command_topic", joint_command_topic_);
+    
+    // Get default control mode and set is_joy_control_
+    std::string default_control_mode;
+    this->get_parameter("default_control_mode", default_control_mode);
+    if (default_control_mode == "joy") {
+        is_joy_control_.store(true);
+        RCLCPP_INFO(this->get_logger(), "Default control mode: Joystick");
+    } else if (default_control_mode == "cmd_vel") {
+        is_joy_control_.store(false);
+        RCLCPP_INFO(this->get_logger(), "Default control mode: /cmd_vel");
+    } else {
+        RCLCPP_WARN(this->get_logger(), "Unknown default_control_mode '%s', defaulting to /cmd_vel", default_control_mode.c_str());
+        is_joy_control_.store(false);
+    }
 
     model_path_ = std::string(ROOT_DIR) + "models/" + model_name_;
     motion_path_ = std::string(ROOT_DIR) + "motions/" + motion_name_;
@@ -155,6 +209,19 @@ void InferenceNode::load_config() {
     RCLCPP_INFO(this->get_logger(), "imu_interface: %s", imu_interface_.c_str());
     RCLCPP_INFO(this->get_logger(), "imu_interface_type: %s", imu_interface_type_.c_str());
     RCLCPP_INFO(this->get_logger(), "baudrate: %d", baudrate_);
+    RCLCPP_INFO(this->get_logger(), "execution_provider: %s", execution_provider_.c_str());
+    if (execution_provider_ == "cuda" || execution_provider_ == "tensorrt") {
+        RCLCPP_INFO(this->get_logger(), "gpu_device_id: %d", gpu_device_id_);
+        if (execution_provider_ == "tensorrt") {
+            RCLCPP_INFO(this->get_logger(), "trt_max_workspace_size: %zu bytes (%.2f GB)", 
+                       trt_max_workspace_size_, trt_max_workspace_size_ / (1024.0 * 1024.0 * 1024.0));
+            RCLCPP_INFO(this->get_logger(), "trt_fp16_enable: %s", trt_fp16_enable_ ? "true" : "false");
+        }
+    }
+    RCLCPP_INFO(this->get_logger(), "enable_profiling: %s", enable_profiling_ ? "true" : "false");
+    if (enable_profiling_) {
+        RCLCPP_INFO(this->get_logger(), "profiling_print_interval: %d", profiling_print_interval_);
+    }
 }
 
 void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Joy> msg) {
@@ -267,6 +334,34 @@ void InferenceNode::subs_joint_state_callback(const std::shared_ptr<sensor_msgs:
         std::unique_lock<std::mutex> lock(interrupt_mutex_);
         for(size_t i = 0; i < 10; i++){
             interrupt_action_[i] = msg->position[i];
+        }
+    }
+}
+
+// ROS 接口模式的回调函数
+void InferenceNode::sensor_imu_callback(const std::shared_ptr<sensor_msgs::msg::Imu> msg){
+    std::lock_guard<std::mutex> lock(imu_mutex_);
+    // 更新IMU数据缓存
+    quat_[0] = msg->orientation.w;
+    quat_[1] = msg->orientation.x;
+    quat_[2] = msg->orientation.y;
+    quat_[3] = msg->orientation.z;
+    ang_vel_[0] = msg->angular_velocity.x;
+    ang_vel_[1] = msg->angular_velocity.y;
+    ang_vel_[2] = msg->angular_velocity.z;
+}
+
+void InferenceNode::sensor_joint_state_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg){
+    std::lock_guard<std::mutex> lock(motor_mutex_);
+    // 更新电机状态缓存
+    size_t msg_size = std::min(msg->position.size(), static_cast<size_t>(joint_num_));
+    for (size_t i = 0; i < msg_size; i++) {
+        joint_obs_[i] = msg->position[i];
+        if (i < msg->velocity.size()) {
+            joint_obs_[joint_num_ + i] = msg->velocity[i];
+        }
+        if (i < msg->effort.size()) {
+            joint_torques_[i] = msg->effort[i];
         }
     }
 }

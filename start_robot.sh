@@ -1,239 +1,262 @@
 #!/bin/bash
+#
+# 机器人系统启动脚本
+# 支持三种运行模式：单进程、多进程、Simulator
+# 使用 tmux 管理多个窗口，inference_node 支持键盘输入
+#
 
-# 颜色定义，用于美化输出
+# 颜色定义
+RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m' # 无颜色
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
 
-# 函数：打印成功消息
-print_success() {
-    echo -e "${GREEN}$1${NC}"
+# 工作区路径
+WORKSPACE_DIR="/home/jetson/roboto_deploy"
+SESSION_NAME="robot_system"
+
+# 显示帮助信息
+show_help() {
+    echo -e "${BLUE}================================${NC}"
+    echo -e "${BLUE}  机器人系统启动脚本${NC}"
+    echo -e "${BLUE}================================${NC}\n"
+    
+    echo -e "${GREEN}用法:${NC}"
+    echo -e "  $0 <mode>\n"
+    
+    echo -e "${GREEN}可用模式:${NC}"
+    echo -e "  ${YELLOW}single${NC}      - 单进程模式（直接硬件访问）"
+    echo -e "  ${YELLOW}multi${NC}       - 多进程模式（ROS 接口）"
+    echo -e "  ${YELLOW}simulator${NC}   - Simulator 模式（模拟输入）"
+    echo -e "  ${YELLOW}stop${NC}        - 停止当前会话\n"
+    
+    echo -e "${GREEN}说明:${NC}"
+    echo -e "  • 使用 tmux 管理多个窗口"
+    echo -e "  • inference_node 窗口支持键盘输入 (A/B/X/Y/Q)"
+    echo -e "  • Ctrl+b 数字键切换窗口\n"
+    
+    echo -e "${GREEN}示例:${NC}"
+    echo -e "  $0 single     # 启动单进程模式"
+    echo -e "  $0 multi      # 启动多进程模式"
+    echo -e "  $0 stop       # 停止系统\n"
 }
 
-# 函数：打印提示消息
-print_info() {
-    echo -e "${YELLOW}$1${NC}"
-}
-
-# 函数：打印错误消息
-print_error() {
-    echo -e "${RED}$1${NC}"
-}
-
-# 函数：启动组件并检查（先启动ROS节点，再设置实时优先级）
-start_component() {
-    local session_name=$1
-    local launch_cmd=$2
-    local node_name=$3
-    local sleep_time=$4
-
-    print_info "启动 $session_name ..."
-    # 在screen会话中启动ROS命令，并确保传递DDS配置环境变量
-    screen -dmS $session_name bash -c "export RMW_IMPLEMENTATION='$RMW_IMPLEMENTATION'; export RMW_FASTRTPS_USE_QOS_FROM_XML='$RMW_FASTRTPS_USE_QOS_FROM_XML'; export FASTRTPS_DEFAULT_PROFILES_FILE='$FASTRTPS_DEFAULT_PROFILES_FILE'; $launch_cmd; exec bash"
-    sleep $sleep_time
-
-    if ! ros2 node list | grep -q "$node_name"; then
-        print_error "$session_name 启动失败！未检测到 $node_name 节点。"
-        cleanup_sessions
+# 检查 tmux 是否安装
+check_tmux() {
+    if ! command -v tmux &> /dev/null; then
+        echo -e "${RED}错误: 未安装 tmux${NC}"
+        echo -e "${YELLOW}请安装 tmux:${NC}"
+        echo -e "  sudo apt install tmux\n"
         exit 1
     fi
 }
 
-# 函数：清理所有会话
-cleanup_sessions() {
-    screen -S imu_session -X quit 2>/dev/null
-    screen -S motor_session -X quit 2>/dev/null
-    screen -S inference_session -X quit 2>/dev/null
-    screen -S joy_session -X quit 2>/dev/null
+# 停止现有会话
+stop_session() {
+    if tmux has-session -t $SESSION_NAME 2>/dev/null; then
+        echo -e "${YELLOW}停止现有会话 '$SESSION_NAME'...${NC}"
+        tmux kill-session -t $SESSION_NAME
+        echo -e "${GREEN}✓ 会话已停止${NC}\n"
+    else
+        echo -e "${YELLOW}没有运行中的会话${NC}\n"
+    fi
 }
 
-# 函数：详细验证 DDS 配置是否生效
-verify_dds_effectiveness() {
-    print_info "详细验证 DDS 配置是否生效..."
-    sleep 2
+# 启动单进程模式
+start_single_process() {
+    echo -e "${CYAN}启动单进程模式...${NC}\n"
     
-    # 1. 检查环境变量
-    print_info "检查环境变量..."
-    echo "RMW_IMPLEMENTATION: $RMW_IMPLEMENTATION"
-    echo "FASTRTPS_DEFAULT_PROFILES_FILE: $FASTRTPS_DEFAULT_PROFILES_FILE"
+    # 创建新会话并启动 inference_node
+    tmux new-session -d -s $SESSION_NAME -n "inference"
     
-    # 2. 验证配置文件是否被读取
-    print_info "验证配置文件读取..."
-    if [ -f "$FASTRTPS_DEFAULT_PROFILES_FILE" ]; then
-        print_success "配置文件存在"
-        
-        # 检查XML语法
-        if command -v xmllint &> /dev/null; then
-            if xmllint --noout "$FASTRTPS_DEFAULT_PROFILES_FILE" 2>/dev/null; then
-                print_success "XML 格式正确"
-            else
-                print_error "XML 格式错误"
-                xmllint "$FASTRTPS_DEFAULT_PROFILES_FILE"
-                return 1
+    # 在 inference 窗口运行 inference_node
+    tmux send-keys -t $SESSION_NAME:inference "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:inference "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '=== Inference Node (单进程模式) ==='" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '按 A/B/X/Y/Q 键控制系统'" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo ''" C-m
+    tmux send-keys -t $SESSION_NAME:inference "ros2 run inference inference_node --ros-args --params-file install/inference/share/inference/config/inference.yaml --params-file install/inference/share/inference/config/robot.yaml --params-file install/imu/share/imu/config/imu.yaml --params-file install/motors/share/motors/config/motors.yaml" C-m
+    
+    # 创建监控窗口
+    tmux new-window -t $SESSION_NAME -n "monitor"
+    tmux send-keys -t $SESSION_NAME:monitor "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "sleep 3" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '=== 系统监控 ==='" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '查看话题: ros2 topic list'" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '查看节点: ros2 node list'" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo ''" C-m
+    
+    # 选择 inference 窗口
+    tmux select-window -t $SESSION_NAME:inference
+}
+
+# 启动多进程模式
+start_multi_process() {
+    echo -e "${CYAN}启动多进程模式...${NC}\n"
+    
+    # 创建新会话并启动 imu_node
+    tmux new-session -d -s $SESSION_NAME -n "imu"
+    tmux send-keys -t $SESSION_NAME:imu "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:imu "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:imu "echo '=== IMU Node ==='" C-m
+    tmux send-keys -t $SESSION_NAME:imu "sleep 1" C-m
+    tmux send-keys -t $SESSION_NAME:imu "ros2 run imu imu_node --ros-args --params-file install/imu/share/imu/config/imu.yaml" C-m
+    
+    # 创建 motors 窗口
+    tmux new-window -t $SESSION_NAME -n "motors"
+    tmux send-keys -t $SESSION_NAME:motors "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:motors "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:motors "echo '=== Motors Node ==='" C-m
+    tmux send-keys -t $SESSION_NAME:motors "sleep 2" C-m
+    tmux send-keys -t $SESSION_NAME:motors "ros2 run motors motors_node --ros-args --params-file install/motors/share/motors/config/motors.yaml" C-m
+    
+    # 创建 inference 窗口
+    tmux new-window -t $SESSION_NAME -n "inference"
+    tmux send-keys -t $SESSION_NAME:inference "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:inference "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '=== Inference Node (多进程模式) ==='" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '按 A/B/X/Y/Q 键控制系统'" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo ''" C-m
+    tmux send-keys -t $SESSION_NAME:inference "sleep 3" C-m
+    tmux send-keys -t $SESSION_NAME:inference "ros2 run inference inference_node --ros-args --params-file install/inference/share/inference/config/inference.yaml --params-file install/inference/share/inference/config/robot.yaml -p use_ros_topics:=true" C-m
+    
+    # 创建监控窗口
+    tmux new-window -t $SESSION_NAME -n "monitor"
+    tmux send-keys -t $SESSION_NAME:monitor "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "sleep 5" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '=== 系统监控 ==='" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '查看话题: ros2 topic list'" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '查看节点: ros2 node list'" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo ''" C-m
+    
+    # 选择 inference 窗口
+    tmux select-window -t $SESSION_NAME:inference
+}
+
+# 启动 Simulator 模式
+start_simulator() {
+    echo -e "${CYAN}启动 Simulator 模式...${NC}\n"
+    
+    # 创建新会话并启动 imu_node
+    tmux new-session -d -s $SESSION_NAME -n "imu"
+    tmux send-keys -t $SESSION_NAME:imu "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:imu "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:imu "echo '=== IMU Node (Simulator) ==='" C-m
+    tmux send-keys -t $SESSION_NAME:imu "sleep 1" C-m
+    tmux send-keys -t $SESSION_NAME:imu "ros2 run imu imu_node --ros-args --params-file install/imu/share/imu/config/imu.yaml" C-m
+    
+    # 创建 inference 窗口
+    tmux new-window -t $SESSION_NAME -n "inference"
+    tmux send-keys -t $SESSION_NAME:inference "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:inference "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '=== Inference Node (Simulator 模式) ==='" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '按 A/B/X/Y/Q 键控制系统'" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo '注意：电机输出将发布到 /joint_command 话题'" C-m
+    tmux send-keys -t $SESSION_NAME:inference "echo ''" C-m
+    tmux send-keys -t $SESSION_NAME:inference "sleep 2" C-m
+    tmux send-keys -t $SESSION_NAME:inference "ros2 run inference inference_node --ros-args --params-file install/inference/share/inference/config/inference.yaml --params-file install/inference/share/inference/config/robot.yaml -p use_ros_topics:=true" C-m
+    
+    # 创建监控窗口
+    tmux new-window -t $SESSION_NAME -n "monitor"
+    tmux send-keys -t $SESSION_NAME:monitor "cd $WORKSPACE_DIR" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "sleep 3" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '=== 系统监控 ==='" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '查看 IMU 数据: ros2 topic echo /imu'" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo '查看关节命令: ros2 topic echo /joint_command'" C-m
+    tmux send-keys -t $SESSION_NAME:monitor "echo ''" C-m
+    
+    # 选择 inference 窗口
+    tmux select-window -t $SESSION_NAME:inference
+}
+
+# 显示连接说明
+show_connection_info() {
+    echo -e "${BLUE}================================${NC}"
+    echo -e "${BLUE}  系统已启动${NC}"
+    echo -e "${BLUE}================================${NC}\n"
+    
+    echo -e "${GREEN}Tmux 快捷键:${NC}"
+    echo -e "  ${YELLOW}Ctrl+b 1${NC}  - 切换到第一个窗口"
+    echo -e "  ${YELLOW}Ctrl+b 2${NC}  - 切换到第二个窗口"
+    echo -e "  ${YELLOW}Ctrl+b 3${NC}  - 切换到第三个窗口"
+    echo -e "  ${YELLOW}Ctrl+b 4${NC}  - 切换到监控窗口"
+    echo -e "  ${YELLOW}Ctrl+b n${NC}  - 下一个窗口"
+    echo -e "  ${YELLOW}Ctrl+b p${NC}  - 上一个窗口"
+    echo -e "  ${YELLOW}Ctrl+b d${NC}  - 分离会话（后台运行）"
+    echo -e "  ${YELLOW}Ctrl+b [${NC}  - 滚动查看历史输出（q 退出）\n"
+    
+    echo -e "${GREEN}inference_node 控制键:${NC}"
+    echo -e "  ${YELLOW}A${NC}  - 初始化/去初始化电机"
+    echo -e "  ${YELLOW}X${NC}  - 重置电机"
+    echo -e "  ${YELLOW}B${NC}  - 开始/暂停推理"
+    echo -e "  ${YELLOW}Y${NC}  - 切换控制模式"
+    echo -e "  ${YELLOW}Q${NC}  - 退出 inference_node\n"
+    
+    echo -e "${GREEN}管理命令:${NC}"
+    echo -e "  ${YELLOW}tmux attach -t $SESSION_NAME${NC}  - 重新连接会话"
+    echo -e "  ${YELLOW}$0 stop${NC}                        - 停止系统\n"
+    
+    echo -e "${BLUE}================================${NC}\n"
+    echo -e "${GREEN}正在连接到 tmux 会话...${NC}\n"
+}
+
+# 主逻辑
+main() {
+    check_tmux
+    
+    case "$1" in
+        single)
+            # 停止现有会话
+            if tmux has-session -t $SESSION_NAME 2>/dev/null; then
+                stop_session
             fi
-        fi
-    else
-        print_error "配置文件不存在: $FASTRTPS_DEFAULT_PROFILES_FILE"
-        return 1
-    fi
-    
-    # 3. 检查进程是否使用了 Fast DDS
-    print_info "检查进程 DDS 实现..."
-    for node in "imu_node" "motors_node" "inference_node" "joy_node"; do
-        local pid=$(pgrep -x "$node" 2>/dev/null)
-        if [ -n "$pid" ]; then
-            # 检查进程环境变量
-            local env_file="/proc/$pid/environ"
-            if [ -f "$env_file" ]; then
-                if grep -z "FASTRTPS_DEFAULT_PROFILES_FILE" "$env_file" >/dev/null 2>&1; then
-                    print_success "$node 环境变量设置正确"
-                else
-                    print_error "$node 缺少 FASTRTPS_DEFAULT_PROFILES_FILE 环境变量"
-                fi
-                
-                if grep -z "RMW_IMPLEMENTATION=rmw_fastrtps_cpp" "$env_file" >/dev/null 2>&1; then
-                    print_success "$node RMW 实现正确"
-                else
-                    print_error "$node RMW 实现不正确"
-                fi
+            
+            start_single_process
+            show_connection_info
+            tmux attach-session -t $SESSION_NAME
+            ;;
+            
+        multi)
+            # 停止现有会话
+            if tmux has-session -t $SESSION_NAME 2>/dev/null; then
+                stop_session
             fi
-        fi
-    done
-    
-    # 4. 检查共享内存传输
-    print_info "检查共享内存传输..."
-    local shm_files=$(ls /dev/shm/ 2>/dev/null | grep -E "(fastrtps|fast_dds|rmw)" | wc -l)
-    if [ "$shm_files" -gt 0 ]; then
-        print_success "共享内存传输活跃 ($shm_files 个文件)"
-    else
-        print_error "共享内存传输未检测到"
-    fi
-    
-    # 5. 测试 DDS 发现性能
-    print_info "测试 DDS 发现性能..."
-    local start_time=$(date +%s%3N)
-    ros2 node list >/dev/null 2>&1
-    local end_time=$(date +%s%3N)
-    local discovery_time=$((end_time - start_time))
-    
-    if [ "$discovery_time" -lt 500 ]; then
-        print_success "DDS 发现延迟: ${discovery_time}ms (优秀)"
-    elif [ "$discovery_time" -lt 1000 ]; then
-        print_info "DDS 发现延迟: ${discovery_time}ms (良好)"
-    else
-        print_error "DDS 发现延迟: ${discovery_time}ms (较慢)"
-    fi
+            
+            start_multi_process
+            show_connection_info
+            tmux attach-session -t $SESSION_NAME
+            ;;
+            
+        simulator|sim)
+            # 停止现有会话
+            if tmux has-session -t $SESSION_NAME 2>/dev/null; then
+                stop_session
+            fi
+            
+            start_simulator
+            show_connection_info
+            tmux attach-session -t $SESSION_NAME
+            ;;
+            
+        stop)
+            stop_session
+            ;;
+            
+        help|--help|-h|"")
+            show_help
+            ;;
+            
+        *)
+            echo -e "${RED}错误: 未知模式 '$1'${NC}\n"
+            show_help
+            exit 1
+            ;;
+    esac
 }
 
-# 切换到脚本目录
-cd "$(dirname "$0")"
-
-# 设置 DDS 配置文件
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-export RMW_FASTRTPS_USE_QOS_FROM_XML=1
-export FASTRTPS_DEFAULT_PROFILES_FILE="$(pwd)/rt_fastdds_profile.xml"
-print_info "设置 DDS 配置文件: $FASTRTPS_DEFAULT_PROFILES_FILE"
-
-# 检查 DDS 配置文件是否存在
-if [ ! -f "$FASTRTPS_DEFAULT_PROFILES_FILE" ]; then
-    print_error "DDS 配置文件不存在: $FASTRTPS_DEFAULT_PROFILES_FILE"
-    exit 1
-fi
-
-# 检查 colcon 和 ros2
-if ! command -v colcon &> /dev/null; then
-    print_error "colcon 未安装，请安装 ROS 2 开发工具"
-    exit 1
-fi
-if ! command -v ros2 &> /dev/null; then
-    print_error "ros2 未安装"
-    exit 1
-fi
-
-# 检查是否已安装screen
-if ! command -v screen &> /dev/null; then
-    print_error "screen 未安装"
-    exit 1
-fi
-
-# 检查是否已source setup文件
-if [ -z "$AMENT_PREFIX_PATH" ]; then
-    print_info "未检测到ROS 2环境，正在执行source..."
-    source /opt/ros/humble/setup.bash || {
-        print_error "无法source /opt/ros/humble/setup.bash，请检查路径是否正确"
-        exit 1
-    }
-fi
-
-# 编译IMU包
-print_info "编译IMU包..."
-cd imu || {
-    print_error "找不到imu目录"
-    exit 1
-}
-colcon build --symlink-install|| {
-    print_error "IMU包编译失败"
-    exit 1
-}
-source install/setup.bash
-cd ..
-
-# 编译电机包
-print_info "编译电机包..."
-cd motors || {
-    print_error "找不到motors目录"
-    exit 1
-}
-colcon build --symlink-install|| {
-    print_error "电机包编译失败"
-    exit 1
-}
-source install/setup.bash
-cd ..
-
-# 编译推理包
-print_info "编译推理包..."
-cd inference || {
-    print_error "找不到inference目录"
-    exit 1
-}
-colcon build --symlink-install|| {
-    print_error "推理包编译失败"
-    exit 1
-}
-source install/setup.bash
-cd ..
-
-# 停止可能正在运行的screen会话
-print_info "停止现有相关screen会话..."
-cleanup_sessions
-
-start_component "imu_session" "ros2 launch hipnuc_imu imu_spec_msg.launch.py" "imu_node" 2
-start_component "motor_session" "ros2 launch motors motors_spec_msg.launch.py" "motors_node" 2
-start_component "inference_session" "ros2 launch inference inference.launch.py" "inference_node" 2
-start_component "joy_session" "ros2 run joy joy_node" "joy_node" 2
-
-# 验证节点的 DDS 配置
-verify_dds_effectiveness
-
-# 所有组件启动完成
-print_success "----------------------------------------"
-print_success "所有组件已在后台成功启动！"
-print_success "使用以下命令查看各组件输出："
-print_success "IMU: screen -r imu_session"
-print_success "电机: screen -r motor_session"
-print_success "推理模块: screen -r inference_session"
-print_success "手柄控制: screen -r joy_session"
-print_success "----------------------------------------"
-print_info "若要退出某个screen会话，按Ctrl+A然后按D"
-print_info "使用以下命令停止所有组件："
-print_info "screen -S imu_session -X quit"
-print_info "screen -S motor_session -X quit"
-print_info "screen -S inference_session -X quit"
-print_info "screen -S joy_session -X quit"
-print_success "----------------------------------------"
-print_info "按下X使能/失能电机"
-print_info "按下A复位电机"
-print_info "按下B开始/暂停推理"
-print_info "按下Y切换控制模式"
+main "$@"

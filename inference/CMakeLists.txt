@@ -43,13 +43,18 @@ set(PUBLIC_DEPENDENCIES
 
 add_subdirectory(src)
 
-add_executable(${PROJECT_NAME}_node src/inference_node.cpp src/ros_interface.cpp)
+add_executable(${PROJECT_NAME}_node 
+  src/inference_node.cpp 
+  src/ros_interface.cpp
+  ../profiler/time_profiler.cpp
+)
 target_include_directories(${PROJECT_NAME}_node
   PUBLIC 
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
   $<INSTALL_INTERFACE:include>
   ${ONNXRUNTIME_INCLUDE_DIR}
   ${CNPY_INCLUDE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../profiler
 )
 target_link_libraries(${PROJECT_NAME}_node PUBLIC ${PUBLIC_DEPENDENCIES} utils)
 target_precompile_headers(${PROJECT_NAME}_node PRIVATE
@@ -76,7 +81,7 @@ install(DIRECTORY launch
 install(DIRECTORY config
   DESTINATION share/${PROJECT_NAME}
 )
-install(FILES ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so.1 ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so.1.21.0 ${CNPY_LIB_DIR}/libcnpy.so
+install(FILES ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so.1 ${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so.1.21.0 ${ONNXRUNTIME_LIB_DIR}/libonnxruntime_providers_shared.so ${ONNXRUNTIME_LIB_DIR}/libonnxruntime_providers_cuda.so ${ONNXRUNTIME_LIB_DIR}/libonnxruntime_providers_tensorrt.so ${CNPY_LIB_DIR}/libcnpy.so
         DESTINATION lib)
 
 ament_export_dependencies(rclcpp sensor_msgs geometry_msgs)

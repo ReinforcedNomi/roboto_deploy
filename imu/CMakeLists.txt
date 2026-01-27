@@ -15,6 +15,8 @@ find_package(spdlog REQUIRED)
 find_package(fmt REQUIRED)
 find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
 find_package(pybind11 REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
 
 set(PUBLIC_DEPENDENCIES
     fmt::fmt spdlog::spdlog pthread)
@@ -57,6 +59,27 @@ install(TARGETS imu_py
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
   RUNTIME DESTINATION bin
+)
+
+# Build IMU Bridge Node
+add_executable(imu_node src/imu_node.cpp)
+target_include_directories(imu_node
+  PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+)
+target_link_libraries(imu_node PUBLIC imu ${PUBLIC_DEPENDENCIES})
+ament_target_dependencies(imu_node PUBLIC rclcpp sensor_msgs)
+
+install(TARGETS imu_node
+  RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
+# Install launch and config files
+install(DIRECTORY launch config
+  DESTINATION share/${PROJECT_NAME}
+  OPTIONAL
 )
 
 ament_export_libraries(imu)
