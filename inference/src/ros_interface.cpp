@@ -1,4 +1,6 @@
 #include "inference_node.hpp"
+#include <thread>
+#include <chrono>
 
 void InferenceNode::load_config() {
     this->declare_parameter<std::string>("model_name", "1.onnx");
@@ -68,6 +70,7 @@ void InferenceNode::load_config() {
     
     // ROS 接口模式参数
     this->declare_parameter<bool>("use_ros_topics", false);  // Use ROS topics instead of direct hardware access
+    this->declare_parameter<bool>("simulator_mode", false);   // Running in simulator mode (no real hardware)
     this->declare_parameter<std::string>("sensor_imu_topic", "/imu");
     this->declare_parameter<std::string>("sensor_joint_state_topic", "/joint_states");
     this->declare_parameter<std::string>("joint_command_topic", "/joint_command");
@@ -142,6 +145,7 @@ void InferenceNode::load_config() {
     this->get_parameter("profiling_print_interval", profiling_print_interval_);
     // Get ROS interface mode parameters
     this->get_parameter("use_ros_topics", use_ros_topics_);
+    this->get_parameter("simulator_mode", simulator_mode_);
     this->get_parameter("sensor_imu_topic", sensor_imu_topic_);
     this->get_parameter("sensor_joint_state_topic", sensor_joint_state_topic_);
     this->get_parameter("joint_command_topic", joint_command_topic_);
@@ -450,6 +454,25 @@ void InferenceNode::init_motors_srv(const std::shared_ptr<std_srvs::srv::Trigger
         init_motors();
         response->success = true;
         response->message = "Motors initialized successfully";
+        
+        // 在 simulator 模式下，自动启动推理（如果尚未运行）
+        if (simulator_mode_ && !is_running_.load()) {
+            // 确保所有资源都已初始化
+            if (!joint_command_publisher_) {
+                RCLCPP_WARN(this->get_logger(), "Cannot auto-start inference: joint_command_publisher_ not initialized");
+                response->message += ". Warning: Cannot auto-start inference (publisher not ready)";
+            } else if (act_.empty() || joint_obs_.empty()) {
+                RCLCPP_WARN(this->get_logger(), "Cannot auto-start inference: arrays not initialized (act_.size()=%zu, joint_obs_.size()=%zu)", 
+                           act_.size(), joint_obs_.size());
+                response->message += ". Warning: Cannot auto-start inference (arrays not ready)";
+            } else {
+                // 短暂延迟，确保所有回调都已处理
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                is_running_.store(true);
+                response->message += ". Inference started automatically (simulator mode)";
+                RCLCPP_INFO(this->get_logger(), "Inference started automatically after motors initialization (simulator mode)");
+            }
+        }
     } catch (const std::exception& e) {
         response->success = false;
         response->message = e.what();
@@ -498,6 +521,11 @@ void InferenceNode::stop_inference_srv(const std::shared_ptr<std_srvs::srv::Trig
 }
 
 void InferenceNode::publish_joint_states() {
+    // 安全检查：确保发布器已创建（仅在直接硬件访问模式下创建）
+    if (!joint_state_publisher_) {
+        RCLCPP_WARN_ONCE(this->get_logger(), "publish_joint_states called but publisher not created (ROS topics mode?)");
+        return;
+    }
     auto msg = sensor_msgs::msg::JointState();
     msg.header.stamp = this->now();
     for (int i = 0; i < joint_num_; i++) {
@@ -520,6 +548,11 @@ void InferenceNode::publish_action() {
 }
 
 void InferenceNode::publish_imu() {
+    // 安全检查：确保发布器已创建（仅在直接硬件访问模式下创建）
+    if (!imu_publisher_) {
+        RCLCPP_WARN_ONCE(this->get_logger(), "publish_imu called but publisher not created (ROS topics mode?)");
+        return;
+    }
     auto msg = sensor_msgs::msg::Imu();
     msg.header.stamp = this->now();
     msg.orientation.w = quat_[0];

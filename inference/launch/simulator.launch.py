@@ -27,36 +27,33 @@ def generate_launch_description():
         'robot.yaml'
     )
     
-    imu_config = os.path.join(
-        get_package_share_directory('imu'),
+    # 获取 motors 配置文件路径（包含 kp, kd, motor_sign 等参数）
+    motor_config = os.path.join(
+        get_package_share_directory('motors'),
         'config',
-        'imu.yaml'
+        'motors.yaml'
     )
     
-    # Simulator 模式示例：真实 IMU + 模拟电机
+    # 获取 sim_mujoco 配置文件路径
+    sim_mujoco_config = os.path.join(
+        get_package_share_directory('sim_mujoco'),
+        'cfg',
+        'sim_x1.yaml'
+    )
+    
+    # Simulator 模式示例：MuJoCo 仿真器 + Inference
+    # sim_mujoco 提供完整的仿真环境（IMU + 电机）
     # 支持任意组合：全真实、全模拟、或部分模拟
-    # 取消注释模拟节点即可使用
     return LaunchDescription([
-        # 真实 IMU Node（可替换为模拟节点）
+        # MuJoCo 仿真节点（提供 IMU 和电机仿真）
+        # 发布 /imu 和 /joint_states，订阅 /joint_command
         Node(
-            package='imu',
-            executable='imu_node',
-            name='imu_node',
+            package='sim_mujoco',
+            executable='sim_mujoco_node',
+            name='sim_mujoco_node',
             output='screen',
-            parameters=[imu_config],
-            prefix='nice -n -10',
-        ),
-        
-        # 模拟电机节点（需要实现 mock_motor_node）
-        # 取消注释以使用模拟电机代替真实硬件
-        # Node(
-        #     package='simulation',
-        #     executable='mock_motor_node',
-        #     name='mock_motor_node',
-        #     output='screen',
-        #     parameters=[{'topic': '/joint_states'}],
-        # ),
-        
+            parameters=[sim_mujoco_config],
+        ),        
         # Inference Node (Simulator 模式必须使用 ROS 接口)
         Node(
             package='inference',
@@ -66,7 +63,8 @@ def generate_launch_description():
             parameters=[
                 inference_config,
                 robot_config,
-                {'use_ros_topics': True}
+                motor_config,  # 加载 motors.yaml 获取 kp, kd, motor_sign 等参数
+                {'use_ros_topics': True, 'simulator_mode': True}
             ],
         ),
     ])

@@ -60,7 +60,16 @@ class InferenceNode : public rclcpp::Node {
         }
 
         // 根据配置选择硬件访问方式
-        if (!use_ros_topics_) {
+        if (simulator_mode_) {
+            // Simulator 模式：不初始化硬件驱动（硬件由 simulator 模拟）
+            RCLCPP_WARN(this->get_logger(), "===========================================");
+            RCLCPP_WARN(this->get_logger(), "Running in SIMULATOR mode");
+            RCLCPP_WARN(this->get_logger(), "Hardware is simulated (no real hardware access)");
+            RCLCPP_WARN(this->get_logger(), "Expecting data from: %s, %s", 
+                       sensor_imu_topic_.c_str(), sensor_joint_state_topic_.c_str());
+            RCLCPP_WARN(this->get_logger(), "===========================================");
+            RCLCPP_INFO(this->get_logger(), "Skip hardware driver initialization (simulator mode)");
+        } else if (!use_ros_topics_) {
             // 直接硬件访问模式：初始化驱动
             RCLCPP_WARN(this->get_logger(), "===========================================");
             RCLCPP_WARN(this->get_logger(), "Running in DIRECT HARDWARE ACCESS mode");
@@ -79,14 +88,14 @@ class InferenceNode : public rclcpp::Node {
                 throw;
             }
         } else {
-            // ROS 接口模式：不初始化硬件驱动
+            // ROS topics 模式：使用真实硬件（通过 imu_node 和 motors_node）
             RCLCPP_WARN(this->get_logger(), "===========================================");
             RCLCPP_WARN(this->get_logger(), "Running in ROS TOPICS mode");
             RCLCPP_WARN(this->get_logger(), "Make sure imu_node and motors_node are running!");
             RCLCPP_WARN(this->get_logger(), "Expecting data from: %s, %s", 
                        sensor_imu_topic_.c_str(), sensor_joint_state_topic_.c_str());
             RCLCPP_WARN(this->get_logger(), "===========================================");
-            RCLCPP_INFO(this->get_logger(), "Skip hardware driver initialization (ROS topics mode)");
+            RCLCPP_INFO(this->get_logger(), "Skip hardware driver initialization (ROS topics mode - hardware accessed via bridge nodes)");
         }
 
         ankle_decouple_ = std::make_shared<Decouple>();
@@ -125,10 +134,22 @@ class InferenceNode : public rclcpp::Node {
         // 使用配置的话题名称（两种模式都统一使用配置）
         action_publisher_ =
             this->create_publisher<sensor_msgs::msg::JointState>(action_topic_, control_command_qos);
-        imu_publisher_ =
-            this->create_publisher<sensor_msgs::msg::Imu>(sensor_imu_topic_, control_command_qos);
-        joint_state_publisher_ =
-            this->create_publisher<sensor_msgs::msg::JointState>(sensor_joint_state_topic_, control_command_qos);
+        
+        // 根据模式创建发布器：
+        // - 直接硬件访问模式：需要发布传感器数据（供外部监控）
+        // - ROS topics 模式：不需要发布传感器数据（由 bridge 节点发布）
+        if (!use_ros_topics_) {
+            // 直接硬件访问模式：创建传感器数据发布器
+            imu_publisher_ =
+                this->create_publisher<sensor_msgs::msg::Imu>(sensor_imu_topic_, control_command_qos);
+            joint_state_publisher_ =
+                this->create_publisher<sensor_msgs::msg::JointState>(sensor_joint_state_topic_, control_command_qos);
+            RCLCPP_INFO(this->get_logger(), "Sensor data publishers created (direct hardware access mode)");
+        } else {
+            // ROS topics 模式：不创建传感器数据发布器（数据由 bridge 节点发布）
+            imu_publisher_ = nullptr;
+            joint_state_publisher_ = nullptr;
+        }
         
         // ROS 接口模式：创建传感器数据订阅器和命令发布器
         if (use_ros_topics_) {
@@ -246,6 +267,7 @@ class InferenceNode : public rclcpp::Node {
     
     // ROS 接口模式配置
     bool use_ros_topics_ = false;             // Use ROS topics for data (true) or direct hardware access (false)
+    bool simulator_mode_ = false;            // Running in simulator mode (no real hardware, only for simulator mode)
     std::string sensor_imu_topic_;            // IMU 数据话题（订阅或发布）
     std::string sensor_joint_state_topic_;    // 关节状态话题（订阅或发布）
     std::string action_topic_;                // 神经网络动作输出话题

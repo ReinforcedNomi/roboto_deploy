@@ -1,4 +1,4 @@
-# ATOM01 ROS2 Deploy
+# ROBOT ROS2 Deploy
 
 [![ROS2](https://img.shields.io/badge/ROS2-Humble-silver)](https://docs.ros.org/en/humble/index.html)
 ![C++](https://img.shields.io/badge/C++-17-blue)
@@ -9,13 +9,15 @@
 
 ## 概述
 
-本仓库提供了使用ROS2作为中间件的部署框架，并具有模块化架构，便于无缝定制和扩展。
+本仓库提供了基于 ROS2 的机器人部署框架，采用模块化架构设计，支持多种运行模式，便于开发、测试和部署。
 
 **主要特性:**
 
-- `易于上手` 提供全部细节代码，便于学习并允许修改代码。
-- `隔离性` 不同功能由不同包实现，支持加入自定义功能包。
-- `长期支持` 本仓库将随着训练仓库代码的更新而更新，并将长期支持。
+- **易于上手** - 提供完整的源代码和详细文档，便于学习和二次开发
+- **模块化设计** - 不同功能由独立包实现（imu、motors、inference、sim_mujoco），支持灵活组合和自定义扩展
+- **多种运行模式** - 支持单进程模式（高性能部署）、多进程模式（易于调试）、Simulator 模式（安全仿真测试）
+- **仿真支持** - 集成 MuJoCo 物理仿真器，支持无硬件环境下的算法开发和测试
+- **长期支持** - 本仓库将随着训练仓库代码的更新而持续维护和更新
 
 ## 📋 快速导航
 
@@ -43,7 +45,9 @@ sudo apt update && sudo apt install -y \
     ccache \
     libfmt-dev \
     libspdlog-dev \
-    libeigen3-dev
+    libeigen3-dev \
+    libglfw3-dev \
+    libdart-external-lodepng-dev
 ```
 
 安装Jetson Orin Nano对应版本的[Jetson Linux](https://developer.nvidia.com/embedded/jetson-linux-r3643) 和 [JetPack](https://developer.nvidia.com/embedded/jetpack-sdk-62)

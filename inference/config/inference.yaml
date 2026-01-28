@@ -36,7 +36,7 @@ inference_node:
         enable_profiling: true
         # Print profiling statistics every N inference calls (0 = disable auto print)
         # Set to 1000 to print stats every 1000 inference calls
-        profiling_print_interval: 1
+        profiling_print_interval: 100
         
         # Data source configuration
         # Use ROS topics for sensor data and motor control (true) or direct hardware access (false)

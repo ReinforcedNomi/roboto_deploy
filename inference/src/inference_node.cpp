@@ -150,6 +150,13 @@ void InferenceNode::apply_action() {
         return;
     }
 
+    // 安全检查：确保数组已初始化
+    if (act_.empty() || last_act_.empty() || act_.size() != joint_num_) {
+        RCLCPP_WARN_ONCE(this->get_logger(), "apply_action: act_ array not properly initialized (size=%zu, joint_num_=%zu)", 
+                        act_.size(), joint_num_);
+        return;
+    }
+
     std::vector<float> motor_target;
     {
         std::unique_lock<std::mutex> lock(act_mutex_);
@@ -162,8 +169,13 @@ void InferenceNode::apply_action() {
 
     if(use_interrupt_ && is_interrupt_.load()){
         std::unique_lock<std::mutex> lock(interrupt_mutex_);
-        for (size_t i = 0; i < 10; i++) {
-            motor_target[14 + i] = interrupt_action_[i];
+        // 安全检查：确保 motor_target 有足够的空间
+        if (motor_target.size() >= 24) {  // 14 + 10 = 24
+            for (size_t i = 0; i < 10; i++) {
+                motor_target[14 + i] = interrupt_action_[i];
+            }
+        } else {
+            RCLCPP_WARN(this->get_logger(), "motor_target size (%zu) is too small for interrupt action", motor_target.size());
         }
     }
 
@@ -177,13 +189,37 @@ void InferenceNode::apply_action() {
             std::unique_lock<std::mutex> lock(motor_mutex_);
             // joint_obs_ 和 joint_torques_ 已在回调中更新
             
+            // 安全检查：确保数组已初始化
+            if (joint_obs_.size() < joint_num_ * 2 || joint_torques_.size() < joint_num_) {
+                RCLCPP_WARN_ONCE(this->get_logger(), "apply_action: joint arrays not properly initialized (joint_obs_.size()=%zu, joint_torques_.size()=%zu, joint_num_=%zu)",
+                                joint_obs_.size(), joint_torques_.size(), joint_num_);
+                return;
+            }
+            
             if (!close_chain_motor_id_.empty()){
+                // 安全检查：确保 motor_target 大小足够
+                if (motor_target.size() < static_cast<size_t>(joint_num_)) {
+                    RCLCPP_WARN_ONCE(this->get_logger(), "apply_action: motor_target size (%zu) < joint_num_ (%d)", 
+                                    motor_target.size(), joint_num_);
+                    return;
+                }
                 process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, 
                                   joint_torques_.data(), motor_target.data(), false);
             }
         }
         
         // 发布控制命令
+        if (!joint_command_publisher_) {
+            RCLCPP_ERROR(this->get_logger(), "joint_command_publisher_ is null! Cannot publish command.");
+            return;
+        }
+        // 安全检查：确保 motor_target 大小正确
+        if (motor_target.size() < joint_num_) {
+            RCLCPP_WARN_ONCE(this->get_logger(), "apply_action: motor_target size (%zu) < joint_num_ (%zu)", 
+                            motor_target.size(), joint_num_);
+            return;
+        }
+        
         auto cmd_msg = sensor_msgs::msg::JointState();
         cmd_msg.header.stamp = this->now();
         for (size_t i = 0; i < joint_num_; i++) {
@@ -214,7 +250,10 @@ void InferenceNode::apply_action() {
             }
             
             // 直接硬件模式：读取后立即发布（数据更及时）
-            publish_joint_states();
+            // ROS topics 模式下不发布，数据由 motors_node 发布
+            if (!use_ros_topics_) {
+                publish_joint_states();
+            }
         }
 
         // 根据配置的控制模式发送命令
@@ -302,9 +341,17 @@ void InferenceNode::inference() {
             Eigen::Quaternionf q_w2b = q_b2w.inverse();
             Eigen::Vector3f gravity_b = q_w2b * gravity_w;
             if (gravity_b.z() > gravity_z_upper_){
-                RCLCPP_FATAL(this->get_logger(), "Robot fell down! Shutting down...");
-                rclcpp::shutdown();
-                return;
+                if (simulator_mode_) {
+                    // Simulator 模式：只警告，不退出（允许在仿真中测试摔倒恢复）
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                        "Robot fell down in simulator! (gravity_b.z=%.3f > %.3f). Continuing...", 
+                                        gravity_b.z(), gravity_z_upper_);
+                } else {
+                    // 真实硬件模式：安全退出（防止硬件损坏）
+                    RCLCPP_FATAL(this->get_logger(), "Robot fell down! Shutting down...");
+                    rclcpp::shutdown();
+                    return;
+                }
             }
             obs_[0 + offset] = gravity_b.x() * obs_scales_gravity_b_;
             obs_[1 + offset] = gravity_b.y() * obs_scales_gravity_b_;
@@ -413,6 +460,12 @@ void InferenceNode::inference() {
 }
 
 void InferenceNode::reset_motors() {
+    if (simulator_mode_) {
+        // Simulator 模式：motors 由 simulator 模拟，不需要重置真实硬件
+        RCLCPP_WARN(this->get_logger(), "reset_motors called in simulator mode - motors are simulated, no hardware reset needed");
+        return;
+    }
+    
     size_t count = 0;
     std::vector<float> motor_default_q(joint_default_angle_.begin(), joint_default_angle_.end());
 
@@ -434,6 +487,18 @@ void InferenceNode::reset_motors() {
 }
 
 void InferenceNode::read_motors() {
+    if (simulator_mode_) {
+        // Simulator 模式：传感器数据来自 simulator，不需要读取真实硬件
+        RCLCPP_WARN(this->get_logger(), "read_motors called in simulator mode - sensor data comes from simulator, no hardware read needed");
+        return;
+    }
+    
+    if (use_ros_topics_) {
+        // ROS topics 模式：传感器数据来自其他节点（imu_node, motors_node），不需要读取和发布
+        RCLCPP_WARN(this->get_logger(), "read_motors called in ROS topics mode - sensor data comes from bridge nodes, no hardware read needed");
+        return;
+    }
+    
     {
         std::unique_lock<std::mutex> lock(joint_mutex_);
         exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int idx) {
@@ -448,11 +513,16 @@ void InferenceNode::read_motors() {
              std::vector<float> dummy_target(joint_num_, 0.0f);
              process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, joint_torques_.data(), dummy_target.data(), true);
         }
+        // 直接硬件访问模式：发布传感器数据（供外部监控）
         publish_joint_states();
     }
 }
 
 void InferenceNode::set_zeros() {
+    if (simulator_mode_) {
+        RCLCPP_WARN(this->get_logger(), "set_zeros called in simulator mode - motors are simulated, no hardware zero setting needed");
+        return;
+    }
     exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
         motor->set_motor_zero();
         std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -460,6 +530,10 @@ void InferenceNode::set_zeros() {
 }
 
 void InferenceNode::clear_errors() {
+    if (simulator_mode_) {
+        RCLCPP_WARN(this->get_logger(), "clear_errors called in simulator mode - motors are simulated, no hardware error clearing needed");
+        return;
+    }
     exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
         motor->clear_motor_error();
         std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -467,22 +541,48 @@ void InferenceNode::clear_errors() {
 }
 
 void InferenceNode::init_motors() {
-    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
-        motor->init_motor();
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
-    });
-    is_init_.store(true);
+    if (simulator_mode_) {
+        // Simulator 模式：不需要初始化真实硬件，只需设置标志
+        RCLCPP_INFO(this->get_logger(), "Initializing motors (simulator mode - no hardware access)");
+        is_init_.store(true);
+    } else {
+        // 真实硬件模式（包括 ROS topics 模式和直接硬件访问模式）：初始化真实硬件
+        exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
+            motor->init_motor();
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        });
+        is_init_.store(true);
+    }
 }
 
 void InferenceNode::deinit_motors() {
-    exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
-        motor->deinit_motor();
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
-    });
-    is_init_.store(false);
+    if (simulator_mode_) {
+        // Simulator 模式：不需要反初始化真实硬件，只需设置标志
+        RCLCPP_INFO(this->get_logger(), "Deinitializing motors (simulator mode - no hardware access)");
+        is_init_.store(false);
+    } else {
+        // 真实硬件模式（包括 ROS topics 模式和直接硬件访问模式）：反初始化真实硬件
+        exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
+            motor->deinit_motor();
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        });
+        is_init_.store(false);
+    }
 }
 
 void InferenceNode::exec_motors_parallel(std::function<void(std::shared_ptr<MotorDriver>&, int)> cmd_func) {
+    // 安全检查：在 simulator 模式下不应该调用此函数
+    if (simulator_mode_) {
+        RCLCPP_WARN_ONCE(this->get_logger(), "exec_motors_parallel called in simulator mode - this should not happen!");
+        return;
+    }
+    
+    // 安全检查：确保 motors_ 数组已初始化
+    if (motors_.empty()) {
+        RCLCPP_ERROR(this->get_logger(), "exec_motors_parallel called but motors_ array is empty! Motors may not be initialized.");
+        return;
+    }
+    
     std::unique_lock<std::mutex> lock(motors_mutex_);
     std::vector<std::function<void()>> tasks;
     size_t count = 0;
@@ -493,6 +593,10 @@ void InferenceNode::exec_motors_parallel(std::function<void(std::shared_ptr<Moto
         tasks.push_back([this, start_idx, num_motors, cmd_func]() {
             for (size_t j = 0; j < num_motors; ++j) {
                 size_t idx = start_idx + j;
+                if (idx >= motors_.size()) {
+                    RCLCPP_ERROR(this->get_logger(), "Motor index %zu out of range (motors_.size() = %zu)", idx, motors_.size());
+                    continue;
+                }
                 cmd_func(motors_[idx], idx); 
             }
         });
@@ -504,14 +608,33 @@ void InferenceNode::exec_motors_parallel(std::function<void(std::shared_ptr<Moto
 
 
 void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_in, float* target, bool forward_only) {
+    // 安全检查：确保 close_chain_motor_id_ 有足够的元素
+    if (close_chain_motor_id_.size() < 4) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: close_chain_motor_id_ size (%zu) < 4", close_chain_motor_id_.size());
+        return;
+    }
+    
     Eigen::VectorXd q(2), vel(2), tau(2);
     int idx1 = close_chain_motor_id_[0];
     int idx2 = close_chain_motor_id_[1];
+    
+    // 安全检查：确保索引在有效范围内
+    if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid indices (idx1=%d, idx2=%d, joint_num_=%d)", 
+                         idx1, idx2, joint_num_);
+        return;
+    }
 
     q << q_in[idx1], q_in[idx2];
     vel << vel_in[idx1], vel_in[idx2];
-    tau << tau[idx1], tau_in[idx2];
+    tau << tau_in[idx1], tau_in[idx2];  // 修复：应该是 tau_in[idx1]，不是 tau[idx1]
 
+    // 安全检查：确保 ankle_decouple_ 已初始化
+    if (!ankle_decouple_) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: ankle_decouple_ is null");
+        return;
+    }
+    
     ankle_decouple_->get_forwardQVT(q, vel, tau, true);
     q_in[idx1] = q[0];
     q_in[idx2] = q[1];
@@ -521,6 +644,18 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
     tau_in[idx2] = tau[1];
 
     if (!forward_only) {
+        // 安全检查：确保 kp_ 和 kd_ 数组大小足够
+        if (idx1 >= static_cast<int>(kp_.size()) || idx2 >= static_cast<int>(kp_.size()) ||
+            idx1 >= static_cast<int>(kd_.size()) || idx2 >= static_cast<int>(kd_.size())) {
+            RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: kp_/kd_ array size insufficient");
+            return;
+        }
+        // 安全检查：确保 target 数组大小足够（需要知道 target 的大小，这里假设至少 joint_num_）
+        // 注意：target 是通过指针传入的，我们无法直接检查大小，但可以通过 joint_num_ 推断
+        if (target == nullptr) {
+            RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: target pointer is null");
+            return;
+        }
         tau << kp_[idx1] * (q[0] - target[idx1]) + kd_[idx1] * (0.0f - vel[0]),
                kp_[idx2] * (q[1] - target[idx2]) + kd_[idx2] * (0.0f - vel[1]);
         ankle_decouple_->get_decoupleQVT(q, vel, tau, true);
@@ -530,10 +665,24 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
 
     idx1 = close_chain_motor_id_[2];
     idx2 = close_chain_motor_id_[3];
+    
+    // 安全检查：确保索引在有效范围内
+    if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid indices for second pair (idx1=%d, idx2=%d, joint_num_=%d)", 
+                         idx1, idx2, joint_num_);
+        return;
+    }
+    
     q << q_in[idx1], q_in[idx2];
     vel << vel_in[idx1], vel_in[idx2];
     tau << tau_in[idx1], tau_in[idx2];
 
+    // 安全检查：确保 ankle_decouple_ 已初始化（第二次调用）
+    if (!ankle_decouple_) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: ankle_decouple_ is null (second pair)");
+        return;
+    }
+    
     ankle_decouple_->get_forwardQVT(q, vel, tau, false);
     q_in[idx1] = q[0];
     q_in[idx2] = q[1];
@@ -543,6 +692,17 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
     tau_in[idx2] = tau[1];
 
     if (!forward_only) {
+        // 安全检查：确保 kp_ 和 kd_ 数组大小足够
+        if (idx1 >= static_cast<int>(kp_.size()) || idx2 >= static_cast<int>(kp_.size()) ||
+            idx1 >= static_cast<int>(kd_.size()) || idx2 >= static_cast<int>(kd_.size())) {
+            RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: kp_/kd_ array size insufficient for second pair");
+            return;
+        }
+        // 安全检查：确保 target 数组大小足够（第二次调用）
+        if (target == nullptr) {
+            RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: target pointer is null (second pair)");
+            return;
+        }
         tau << kp_[idx1] * (q[0] - target[idx1]) + kd_[idx1] * (0.0f - vel[0]),
                kp_[idx2] * (q[1] - target[idx2]) + kd_[idx2] * (0.0f - vel[1]);
         ankle_decouple_->get_decoupleQVT(q, vel, tau, false);

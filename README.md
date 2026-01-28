@@ -1,4 +1,4 @@
-# ATOM01 ROS2 Deploy
+# ROBOT ROS2 Deploy
 
 [![ROS2](https://img.shields.io/badge/ROS2-Humble-silver)](https://docs.ros.org/en/humble/index.html)
 ![C++](https://img.shields.io/badge/C++-17-blue)
@@ -9,16 +9,23 @@
 
 ## Overview
 
-This repository provides a deployment framework using ROS2 as middleware with a modular architecture for seamless customization and extension.
-
-**Maintainer**: Zhihao Liu
-**Contact**: <ZhihaoLiu_hit@163.com>
+This repository provides a ROS2-based robot deployment framework with a modular architecture design, supporting multiple operation modes for development, testing, and deployment.
 
 **Key Features:**
 
-- `Easy to Use` Provides complete detailed code for learning and code modification.
-- `Isolation` Different functions are implemented by different packages, supporting custom function packages.
-- `Long-term Support` This repository will be updated with the training repository code and will be supported long-term.
+- **Easy to Use** - Provides complete source code and detailed documentation for learning and customization
+- **Modular Design** - Different functions are implemented by independent packages (imu, motors, inference, sim_mujoco), supporting flexible combination and custom extensions
+- **Multiple Operation Modes** - Supports single-process mode (high-performance deployment), multi-process mode (easy debugging), and Simulator mode (safe simulation testing)
+- **Simulation Support** - Integrated MuJoCo physics simulator for algorithm development and testing without hardware
+- **Long-term Support** - This repository will be continuously maintained and updated along with the training repository code
+
+## 📋 Quick Navigation
+
+- [Environment Setup](#environment-setup) - System dependencies and environment preparation
+- [Hardware Connection](#hardware-connection) - CAN interface and IMU configuration
+- [Software Usage](#software-usage) - Package compilation and usage
+- [System Architecture and Operation Modes](#system-architecture-and-operation-modes)
+- [Detailed Architecture Documentation](ARCHITECTURE.md) - Complete architecture documentation
 
 ## Environment Setup
 
@@ -461,6 +468,33 @@ After ensuring IMU is started, motors are started and properly reset, launch:
 source install/setup.bash
 ros2 launch inference inference.launch.py
 ```
+
+---
+
+## System Architecture and Operation Modes
+
+This system supports three operation modes. For detailed information, please refer to [ARCHITECTURE.md](ARCHITECTURE.md):
+
+1. **Single Process Mode**: All functions run in one process for optimal performance
+2. **Multi Process Mode**: Multiple independent processes communicate via ROS topics for easy debugging
+3. **Simulator Mode**: Supports flexible combination of real hardware and simulated nodes
+
+**Quick Start**:
+
+```bash
+# Single Process Mode (Recommended for deployment)
+ros2 launch inference single_process.launch.py
+
+# Multi Process Mode (Recommended for development)
+ros2 launch inference multi_process.launch.py
+
+# Simulator Mode (Simulation testing)
+ros2 launch inference simulator.launch.py
+```
+
+For detailed architecture documentation, mode comparison, and usage guidelines, please refer to the `ARCHITECTURE.md` document.
+
+---
 
 ### Joy
 
