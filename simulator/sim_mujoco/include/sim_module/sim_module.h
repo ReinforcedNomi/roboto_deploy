@@ -3,15 +3,13 @@
 #include <cstdio>
 #include <cstring>
 #include <eigen3/Eigen/Core>
+#include <eigen3/Eigen/Geometry>
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <eigen3/Eigen/Core>
-#include <unordered_map>
 
 #include "sim_module/simulate.h"
 #include "sim_module/glfw_adapter.h"
-#include "sim_module/simulate.h"
 #include "sim_module/array_safety.h"
 
 #include <rclcpp/rclcpp.hpp>
@@ -104,6 +102,8 @@ class SimModule {
   void CmdCallback(const sensor_msgs::msg::JointState::SharedPtr msg);
   void ReadSensorData(sensor_msgs::msg::Imu& imu_data, sensor_msgs::msg::JointState& joint_state);
   void WriteMotorCmd(const sensor_msgs::msg::JointState& cmd);
+  /** 根据当前 q/dq 与已有 target_* 计算 PD 力矩并写入 d_->ctrl（供 WriteMotorCmd 与多步时复用） */
+  void ComputeCtrlFromState();
 
  private:
   // ROS2 节点引用（由外部创建和管理）
@@ -115,9 +115,14 @@ class SimModule {
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
   
   std::vector<std::string> joint_names_;
-  std::unordered_map<std::string, int> joint_state_index_map_;
   std::thread render_thread_;
   std::atomic<bool> is_render_thread_running_ = false;
+
+  // IMU 传感器索引（通过名称查找，避免硬编码索引）
+  int imu_quat_id_ = -1;        // 四元数传感器索引起始位置
+  int imu_gyro_id_ = -1;        // 角速度传感器索引起始位置
+  int imu_accel_id_ = -1;       // 线性加速度传感器索引起始位置
+  int imu_site_id_ = -1;        // IMU site ID（用于获取旋转矩阵）
 
   // pid
   array_t target_q_;
@@ -126,10 +131,12 @@ class SimModule {
   array_t kp_;
   array_t kd_;
   array_t motor_torque_;
-
-  // 默认 PID 参数（当 JointState 消息中没有 stiffness/damping 时使用）
+  
+  // 默认 PID 参数（当 JointState 消息中没有 stiffness/damping 时使用，或 motors.yaml 未提供时）
   double default_kp_ = 20.0;
   double default_kd_ = 1.0;
+
+  double dt_ = 0.001;
 
   // model and data
   mjModel* m_ = nullptr;

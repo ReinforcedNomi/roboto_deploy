@@ -1,4 +1,6 @@
-model_file: mjcf/xyber_x1_flat.xml
+model_file: mjcf/robot_x1.xml
+# 控制周期 dt (s)，每条 joint_command 持续的时间；与 inference 的 dt 一致时频率对齐。未写则默认 0.005
+dt: 0.001
 render_frequecy: 50      # 数据发布频率
 
 sub_reset_sim_topic: /reset_sim

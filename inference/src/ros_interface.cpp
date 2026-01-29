@@ -115,6 +115,10 @@ void InferenceNode::load_config() {
     this->get_parameter("kd", kd_);
     this->get_parameter("motor_sign", motor_sign_);
     this->get_parameter("close_chain_motor_id", close_chain_motor_id_);
+    // 将硬件ID（从1开始）转换为数组索引（从0开始）
+    for (auto& id : close_chain_motor_id_) {
+        id -= 1;
+    }
     this->get_parameter("joint_default_angle", joint_default_angle_);
     this->get_parameter("joint_limits", joint_limits_);
     this->get_parameter("usd2urdf", usd2urdf_);

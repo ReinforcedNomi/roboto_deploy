@@ -52,7 +52,10 @@ def generate_launch_description():
             executable='sim_mujoco_node',
             name='sim_mujoco_node',
             output='screen',
-            parameters=[sim_mujoco_config],
+            parameters=[
+                sim_mujoco_config,
+                motor_config,  # 加载 motors.yaml 获取 kp, kd, motor_sign 等参数
+            ],
         ),        
         # Inference Node (Simulator 模式必须使用 ROS 接口)
         Node(
