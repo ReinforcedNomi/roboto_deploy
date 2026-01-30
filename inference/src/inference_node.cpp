@@ -124,12 +124,14 @@ void InferenceNode::reset() {
     std::fill(motion_pos_.begin(), motion_pos_.end(), 0.0f);
     std::fill(motion_vel_.begin(), motion_vel_.end(), 0.0f);
     std::fill(cmd_vel_.begin(), cmd_vel_.end(), 0.0f);
-    std::fill(quat_.begin(), quat_.end(), 0.0f);
+    // 单位四元数 (w,x,y,z)=(1,0,0,0)，避免零四元数导致 gravity_b 计算异常（obs_[3:6] 超出 [-1,1]）
+    quat_[0] = 1.0f; quat_[1] = 0.0f; quat_[2] = 0.0f; quat_[3] = 0.0f;
     std::fill(ang_vel_.begin(), ang_vel_.end(), 0.0f);
     if (active_ctx_) {
         std::fill(active_ctx_->input_buffer.begin(), active_ctx_->input_buffer.end(), 0.0f);
         std::fill(active_ctx_->output_buffer.begin(), active_ctx_->output_buffer.end(), 0.0f);
     }
+    // 初始化 act_ 和 last_act_ 为 0
     std::fill(act_.begin(), act_.end(), 0.0f);
     std::fill(last_act_.begin(), last_act_.end(), 0.0f);
     std::fill(joint_torques_.begin(), joint_torques_.end(), 0.0f);
@@ -156,6 +158,26 @@ void InferenceNode::apply_action() {
                         act_.size(), joint_num_);
         return;
     }
+    
+    // 等待推理至少完成一次：检查 act_ 是否已被更新（不全为0）
+    // 如果 act_ 全为0，说明推理还没完成，不发布命令
+    bool has_non_zero = false;
+    {
+        std::unique_lock<std::mutex> lock(act_mutex_);
+        for (size_t i = 0; i < act_.size(); i++) {
+            if (std::abs(act_[i]) > 1e-6f) {  // 检查是否非零（考虑浮点误差）
+                has_non_zero = true;
+                break;
+            }
+        }
+    }
+    if (!has_non_zero) {
+        return;  // act_ 还是初始值0，推理还没完成，不发布命令
+    }
+
+    // 静态计数器，用于打印前3个周期的调试信息
+    static int apply_count = 0;
+    apply_count++;
 
     std::vector<float> motor_target;
     {
@@ -165,6 +187,21 @@ void InferenceNode::apply_action() {
         }
         last_act_ = act_;
         motor_target = act_;
+        
+        // 打印前3个周期的 act_ 和 motor_target 值（前5个关节）
+        if (apply_count <= 3) {
+            RCLCPP_INFO(this->get_logger(), "=== apply_action() Cycle %d ===", apply_count);
+            size_t print_count = std::min(static_cast<size_t>(5), act_.size());
+            for (size_t i = 0; i < print_count; i++) {
+                std::string joint_name = (i < joint_names_.size()) ? joint_names_[i] : ("joint_" + std::to_string(i + 1));
+                RCLCPP_INFO(this->get_logger(), "  [%zu] %s: act_=%.4f, motor_target=%.4f, joint_default_angle=%.4f", 
+                           i, joint_name.c_str(), act_[i], motor_target[i], 
+                           (i < joint_default_angle_.size()) ? joint_default_angle_[i] : 0.0);
+            }
+            if (act_.size() > 5) {
+                RCLCPP_INFO(this->get_logger(), "  ... (showing first 5 joints, total %zu joints)", act_.size());
+            }
+        }
     }
 
     if(use_interrupt_ && is_interrupt_.load()){
@@ -203,8 +240,30 @@ void InferenceNode::apply_action() {
                                     motor_target.size(), joint_num_);
                     return;
                 }
+                // 调试：打印 process_close_chain 前后的值（闭链关节）
+                if (apply_count <= 3) {
+                    RCLCPP_INFO(this->get_logger(), "=== Before process_close_chain (close chain joints) ===");
+                    for (auto urdf_idx : close_chain_motor_id_) {
+                        if (urdf_idx >= 0 && static_cast<size_t>(urdf_idx) < motor_target.size() && 
+                            static_cast<size_t>(urdf_idx) < joint_names_.size()) {
+                            std::string joint_name = joint_names_[urdf_idx];
+                            RCLCPP_INFO(this->get_logger(), "  [%d] %s: motor_target=%.4f", urdf_idx, joint_name.c_str(), motor_target[urdf_idx]);
+                        }
+                    }
+                }
                 process_close_chain(joint_obs_.data(), joint_obs_.data() + joint_num_, 
                                   joint_torques_.data(), motor_target.data(), false);
+                // 调试：打印 process_close_chain 后的值（闭链关节）
+                if (apply_count <= 3) {
+                    RCLCPP_INFO(this->get_logger(), "=== After process_close_chain (close chain joints) ===");
+                    for (auto urdf_idx : close_chain_motor_id_) {
+                        if (urdf_idx >= 0 && static_cast<size_t>(urdf_idx) < motor_target.size() && 
+                            static_cast<size_t>(urdf_idx) < joint_names_.size()) {
+                            std::string joint_name = joint_names_[urdf_idx];
+                            RCLCPP_INFO(this->get_logger(), "  [%d] %s: motor_target=%.4f (converted to torque)", urdf_idx, joint_name.c_str(), motor_target[urdf_idx]);
+                        }
+                    }
+                }
             }
         }
         
@@ -223,10 +282,29 @@ void InferenceNode::apply_action() {
         auto cmd_msg = sensor_msgs::msg::JointState();
         cmd_msg.header.stamp = this->now();
         for (size_t i = 0; i < joint_num_; i++) {
-            cmd_msg.name.push_back("joint_" + std::to_string(i + 1));
+            // 使用实际的关节名称（如果可用），否则使用通用名称
+            if (i < joint_names_.size()) {
+                cmd_msg.name.push_back(joint_names_[i]);
+            } else {
+                cmd_msg.name.push_back("joint_" + std::to_string(i + 1));
+            }
             cmd_msg.position.push_back(motor_target[i]);
         }
         joint_command_publisher_->publish(cmd_msg);
+        
+        // 打印前3个周期的 /joint_command 话题值（前5个关节）
+        if (apply_count <= 3) {
+            RCLCPP_INFO(this->get_logger(), "=== apply_action() /joint_command topic Cycle %d ===", apply_count);
+            size_t print_count = std::min(static_cast<size_t>(5), motor_target.size());
+            for (size_t i = 0; i < print_count; i++) {
+                std::string joint_name = (i < joint_names_.size()) ? joint_names_[i] : ("joint_" + std::to_string(i + 1));
+                RCLCPP_INFO(this->get_logger(), "  [%zu] %s: motor_target[i]=%.4f (after smoothing, act_alpha=%.3f)", 
+                           i, joint_name.c_str(), motor_target[i], act_alpha_);
+            }
+            if (motor_target.size() > 5) {
+                RCLCPP_INFO(this->get_logger(), "  ... (showing first 5 joints, total %zu joints)", motor_target.size());
+            }
+        }
         
     } else {
         // 直接硬件访问模式（原有逻辑）
@@ -258,6 +336,7 @@ void InferenceNode::apply_action() {
 
         // 根据配置的控制模式发送命令
         exec_motors_parallel([this, &motor_target](std::shared_ptr<MotorDriver>& motor, int idx) {
+            // idx 是 URDF 索引，close_chain_motor_id_ 也是 URDF 索引，直接判断
             bool is_close_chain = std::find(close_chain_motor_id_.begin(), close_chain_motor_id_.end(), idx) 
                                 != close_chain_motor_id_.end();
             
@@ -291,12 +370,14 @@ void InferenceNode::inference() {
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     auto period = std::chrono::microseconds(static_cast<long long>(dt_ * 1000 * 1000 * decimation_));
 
+    static int inference_cycle = 0;
     while(rclcpp::ok()){
         auto loop_start = std::chrono::steady_clock::now();
         if(!is_running_.load()){
             std::this_thread::sleep_for(period);
             continue;
         }
+        inference_cycle++;
 
         int offset = 0;
 
@@ -369,8 +450,14 @@ void InferenceNode::inference() {
 
         {
             std::unique_lock<std::mutex> lock(joint_mutex_);
+            // 观察归一化：减去 joint_default_angle（与训练脚本一致）
+            // 训练脚本：q_ = q - default_pos, q_obs[i] = q_[usd2urdf[i]]
+            // Policy 看到的是相对于默认姿态的偏移，而非绝对位置
             for (int i = 0; i < joint_num_; i++) {
-                obs_[offset + i] = joint_obs_[usd2urdf_[i]] * obs_scales_dof_pos_;
+                // 计算相对于 joint_default_angle 的偏移
+                float q_offset = joint_obs_[usd2urdf_[i]] - static_cast<float>(joint_default_angle_[usd2urdf_[i]]);
+                obs_[offset + i] = q_offset * obs_scales_dof_pos_;
+                // 速度不需要归一化（速度本身就是相对于默认姿态的）
                 obs_[offset + joint_num_ + i] = joint_obs_[joint_num_ + usd2urdf_[i]] * obs_scales_dof_vel_;
             }
         }
@@ -390,6 +477,17 @@ void InferenceNode::inference() {
             return std::clamp(val, -clip_observations_, clip_observations_);
         });
 
+        // 打印前3个周期的 obs 值（前15维 + 总维度）
+        if (inference_cycle <= 3) {
+            RCLCPP_INFO(this->get_logger(), "=== inference() Cycle %d obs_ (dim=%zu) ===", inference_cycle, obs_.size());
+            size_t print_obs = std::min(static_cast<size_t>(15), obs_.size());
+            for (size_t i = 0; i < print_obs; i++) {
+                RCLCPP_INFO(this->get_logger(), "  obs_[%zu]=%.4f", i, obs_[i]);
+            }
+            if (obs_.size() > 15) {
+                RCLCPP_INFO(this->get_logger(), "  ... (showing first 15, total %zu)", obs_.size());
+            }
+        }
 
         bool is_beyondmimic = is_beyondmimic_.load();
         int obs_num = is_beyondmimic ? motion_obs_num_: obs_num_;
@@ -460,13 +558,62 @@ void InferenceNode::inference() {
 }
 
 void InferenceNode::reset_motors() {
-    if (simulator_mode_) {
-        // Simulator 模式：motors 由 simulator 模拟，不需要重置真实硬件
-        RCLCPP_WARN(this->get_logger(), "reset_motors called in simulator mode - motors are simulated, no hardware reset needed");
+    if (!is_init_.load()) {
+        RCLCPP_WARN(this->get_logger(), "Motors are not initialized, cannot reset.");
         return;
     }
     
-    size_t count = 0;
+    if (simulator_mode_) {
+        // Simulator 模式：sim_mujoco 已经在启动时设置了初始关节位置，不需要重置
+        RCLCPP_INFO(this->get_logger(), "reset_motors called in simulator mode - sim_mujoco already initialized joints to joint_default_angle");
+        return;
+    }
+    
+    if (use_ros_topics_) {
+        // ROS topics 模式：通过 ROS 话题发布 joint_default_angle
+        if (!joint_command_publisher_) {
+            RCLCPP_ERROR(this->get_logger(), "joint_command_publisher_ is null! Cannot reset motors via ROS topics.");
+            return;
+        }
+        
+        // 准备 motor_default_q（应用 close_chain 处理）
+        std::vector<float> motor_default_q(joint_default_angle_.begin(), joint_default_angle_.end());
+        
+        if (!close_chain_motor_id_.empty()){
+            std::vector<float> dummy_vel(joint_num_, 0.0f);
+            std::vector<float> dummy_tau(joint_num_, 0.0f);
+            std::vector<float> dummy_target(joint_num_, 0.0f);
+            process_close_chain(motor_default_q.data(), dummy_vel.data(), dummy_tau.data(), dummy_target.data(), true);
+        }
+        
+        // 发布 joint_default_angle 到 /joint_command 话题（发布10次，每次延迟100ms）
+        int publish_count = 10;
+        int delay_ms = 100;
+        
+        for (int i = 0; i < publish_count; i++) {
+            auto cmd_msg = sensor_msgs::msg::JointState();
+            cmd_msg.header.stamp = this->now();
+            for (size_t j = 0; j < joint_num_; j++) {
+                if (j < joint_names_.size()) {
+                    cmd_msg.name.push_back(joint_names_[j]);
+                } else {
+                    cmd_msg.name.push_back("joint_" + std::to_string(j + 1));
+                }
+                cmd_msg.position.push_back(motor_default_q[j]);
+            }
+            joint_command_publisher_->publish(cmd_msg);
+            
+            if (i < publish_count - 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
+        }
+        
+        RCLCPP_INFO(this->get_logger(), "Reset motors via ROS topics (published %d times)", publish_count);
+        return;
+    }
+    
+    // 直接硬件访问模式：通过 exec_motors_parallel 直接控制硬件
+    // 准备 motor_default_q（应用 close_chain 处理）
     std::vector<float> motor_default_q(joint_default_angle_.begin(), joint_default_angle_.end());
 
     if (!close_chain_motor_id_.empty()){
@@ -477,6 +624,7 @@ void InferenceNode::reset_motors() {
     }
 
     exec_motors_parallel([this, &motor_default_q](std::shared_ptr<MotorDriver>& motor, int idx) {
+        // idx 是 URDF 索引，close_chain_motor_id_ 也是 URDF 索引，直接判断
         if (std::find(close_chain_motor_id_.begin(), close_chain_motor_id_.end(), idx) == close_chain_motor_id_.end()) {
                 motor->motor_mit_cmd(motor_default_q[idx] * motor_sign_[idx], 0.0f, kp_[idx]/2.0f, kd_[idx]/2.0f, 0.0f);
         } else {
@@ -523,6 +671,13 @@ void InferenceNode::set_zeros() {
         RCLCPP_WARN(this->get_logger(), "set_zeros called in simulator mode - motors are simulated, no hardware zero setting needed");
         return;
     }
+    
+    if (use_ros_topics_) {
+        // ROS topics 模式：电机控制由 motors_node 负责，不需要直接访问硬件
+        RCLCPP_INFO(this->get_logger(), "set_zeros called in ROS topics mode - motor control is handled by motors_node, not direct hardware access");
+        return;
+    }
+    
     exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
         motor->set_motor_zero();
         std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -534,6 +689,13 @@ void InferenceNode::clear_errors() {
         RCLCPP_WARN(this->get_logger(), "clear_errors called in simulator mode - motors are simulated, no hardware error clearing needed");
         return;
     }
+    
+    if (use_ros_topics_) {
+        // ROS topics 模式：电机控制由 motors_node 负责，不需要直接访问硬件
+        RCLCPP_INFO(this->get_logger(), "clear_errors called in ROS topics mode - motor control is handled by motors_node, not direct hardware access");
+        return;
+    }
+    
     exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
         motor->clear_motor_error();
         std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -542,11 +704,18 @@ void InferenceNode::clear_errors() {
 
 void InferenceNode::init_motors() {
     if (simulator_mode_) {
-        // Simulator 模式：不需要初始化真实硬件，只需设置标志
+        // Simulator 模式：不需要初始化真实硬件，只需设置标志并启动推理
         RCLCPP_INFO(this->get_logger(), "Initializing motors (simulator mode - no hardware access)");
         is_init_.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        is_running_.store(true);
+    } else if (use_ros_topics_) {
+        // ROS topics 模式：电机初始化由 motors_node 负责，只需设置标志
+        RCLCPP_INFO(this->get_logger(), "Initializing motors (ROS topics mode - motor initialization handled by motors_node)");
+        is_init_.store(true);
     } else {
-        // 真实硬件模式（包括 ROS topics 模式和直接硬件访问模式）：初始化真实硬件
+        // 直接硬件访问模式：需要初始化真实硬件
+        RCLCPP_INFO(this->get_logger(), "Initializing motors (direct hardware access mode)");
         exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
             motor->init_motor();
             std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -559,21 +728,31 @@ void InferenceNode::deinit_motors() {
     if (simulator_mode_) {
         // Simulator 模式：不需要反初始化真实硬件，只需设置标志
         RCLCPP_INFO(this->get_logger(), "Deinitializing motors (simulator mode - no hardware access)");
-        is_init_.store(false);
+        is_running_.store(false);
+    } else if (use_ros_topics_) {
+        // ROS topics 模式：电机反初始化由 motors_node 负责，只需设置标志
+        RCLCPP_INFO(this->get_logger(), "Deinitializing motors (ROS topics mode - motor deinitialization handled by motors_node)");
     } else {
-        // 真实硬件模式（包括 ROS topics 模式和直接硬件访问模式）：反初始化真实硬件
+        // 直接硬件访问模式：需要反初始化真实硬件
+        RCLCPP_INFO(this->get_logger(), "Deinitializing motors (direct hardware access mode)");
         exec_motors_parallel([](std::shared_ptr<MotorDriver>& motor, int idx) {
             motor->deinit_motor();
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         });
-        is_init_.store(false);
     }
+    is_init_.store(false);
 }
 
 void InferenceNode::exec_motors_parallel(std::function<void(std::shared_ptr<MotorDriver>&, int)> cmd_func) {
     // 安全检查：在 simulator 模式下不应该调用此函数
     if (simulator_mode_) {
         RCLCPP_WARN_ONCE(this->get_logger(), "exec_motors_parallel called in simulator mode - this should not happen!");
+        return;
+    }
+    
+    // 安全检查：在 ROS topics 模式下不应该调用此函数（电机控制通过 ROS 话题进行）
+    if (use_ros_topics_) {
+        RCLCPP_WARN_ONCE(this->get_logger(), "exec_motors_parallel called in ROS topics mode - motor control should be done via ROS topics, not direct hardware access!");
         return;
     }
     
@@ -614,13 +793,15 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
         return;
     }
     
+    // close_chain_motor_id_ 是 URDF 索引（joint_names_ 顺序），直接使用
+    // q_in, vel_in, tau_in, target 都是按 URDF 顺序存储的
     Eigen::VectorXd q(2), vel(2), tau(2);
     int idx1 = close_chain_motor_id_[0];
     int idx2 = close_chain_motor_id_[1];
     
-    // 安全检查：确保索引在有效范围内
+    // 安全检查：确保 URDF 索引在有效范围内
     if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_) {
-        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid indices (idx1=%d, idx2=%d, joint_num_=%d)", 
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid URDF indices (idx1=%d, idx2=%d, joint_num_=%d)", 
                          idx1, idx2, joint_num_);
         return;
     }
@@ -663,12 +844,13 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
         target[idx2] = tau[1];
     }
 
+    // 第二对闭链关节：直接使用 URDF 索引
     idx1 = close_chain_motor_id_[2];
     idx2 = close_chain_motor_id_[3];
     
-    // 安全检查：确保索引在有效范围内
+    // 安全检查：确保 URDF 索引在有效范围内
     if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_) {
-        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid indices for second pair (idx1=%d, idx2=%d, joint_num_=%d)", 
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid URDF indices for second pair (idx1=%d, idx2=%d, joint_num_=%d)", 
                          idx1, idx2, joint_num_);
         return;
     }

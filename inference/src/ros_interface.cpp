@@ -114,14 +114,38 @@ void InferenceNode::load_config() {
     this->get_parameter("kp", kp_);
     this->get_parameter("kd", kd_);
     this->get_parameter("motor_sign", motor_sign_);
+    // close_chain_motor_id_ 是可选参数，如果未设置则使用默认空列表（禁用闭链约束）
+    // 如果配置文件中没有此参数，get_parameter 会使用 declare_parameter 时的默认值（空列表）
     this->get_parameter("close_chain_motor_id", close_chain_motor_id_);
-    // 将硬件ID（从1开始）转换为数组索引（从0开始）
-    for (auto& id : close_chain_motor_id_) {
-        id -= 1;
+    if (close_chain_motor_id_.empty()) {
+        RCLCPP_INFO(this->get_logger(), "close_chain_motor_id is empty, close chain constraint disabled - all joints controlled independently");
+    } else {
+        RCLCPP_INFO(this->get_logger(), "close_chain_motor_id has %zu joints, close chain constraint enabled", close_chain_motor_id_.size());
     }
     this->get_parameter("joint_default_angle", joint_default_angle_);
     this->get_parameter("joint_limits", joint_limits_);
     this->get_parameter("usd2urdf", usd2urdf_);
+    
+    // 初始化关节名称列表（按URDF顺序，与MuJoCo加载后的顺序一致）
+    joint_names_ = {
+        "left_thigh_yaw_joint", "left_thigh_roll_joint", "left_thigh_pitch_joint",
+        "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+        "right_thigh_yaw_joint", "right_thigh_roll_joint", "right_thigh_pitch_joint",
+        "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+        "torso_joint", "left_arm_pitch_joint", "left_arm_roll_joint",
+        "left_arm_yaw_joint", "left_elbow_pitch_joint", "left_elbow_yaw_joint",
+        "right_arm_pitch_joint", "right_arm_roll_joint", "right_arm_yaw_joint",
+        "right_elbow_pitch_joint", "right_elbow_yaw_joint"
+    };
+    // 确保关节名称数量与 joint_num_ 匹配
+    if (joint_names_.size() != static_cast<size_t>(joint_num_)) {
+        RCLCPP_WARN(this->get_logger(), "Joint names count (%zu) doesn't match joint_num_ (%d), using generic names", 
+                   joint_names_.size(), joint_num_);
+        joint_names_.clear();
+        for (int i = 0; i < joint_num_; i++) {
+            joint_names_.push_back("joint_" + std::to_string(i + 1));
+        }
+    }
     this->get_parameter("gravity_z_upper", gravity_z_upper_);
 
     this->get_parameter("motor_id", motor_id_);
@@ -201,6 +225,22 @@ void InferenceNode::load_config() {
     print_vector("close_chain_motor_id", close_chain_motor_id_);
     print_vector("joint_default_angle", joint_default_angle_);
     print_vector("joint_limits", joint_limits_);
+    
+    // 从 joint_limits_ 提取上下限（joint_limits_ 是成对存储的：[lower0, upper0, lower1, upper1, ...]）
+    joint_limits_lower_.clear();
+    joint_limits_upper_.clear();
+    if (joint_limits_.size() >= static_cast<size_t>(joint_num_ * 2)) {
+        for (int i = 0; i < joint_num_; i++) {
+            joint_limits_lower_.push_back(joint_limits_[i * 2]);
+            joint_limits_upper_.push_back(joint_limits_[i * 2 + 1]);
+        }
+        RCLCPP_INFO(this->get_logger(), "Extracted joint limits: %zu lower, %zu upper values", 
+                   joint_limits_lower_.size(), joint_limits_upper_.size());
+    } else {
+        RCLCPP_WARN(this->get_logger(), "joint_limits size (%zu) < joint_num_ * 2 (%d), cannot extract limits", 
+                   joint_limits_.size(), joint_num_ * 2);
+    }
+    
     print_vector("usd2urdf", usd2urdf_);
     RCLCPP_INFO(this->get_logger(), "gravity_z_upper: %f", gravity_z_upper_);
 
@@ -298,7 +338,7 @@ void InferenceNode::subs_joy_callback(const std::shared_ptr<sensor_msgs::msg::Jo
                 std::fill(motion_pos_.begin(), motion_pos_.end(), 0.0f);
                 std::fill(motion_vel_.begin(), motion_vel_.end(), 0.0f);
                 std::fill(cmd_vel_.begin(), cmd_vel_.end(), 0.0f);
-                std::fill(quat_.begin(), quat_.end(), 0.0f);
+                quat_[0] = 1.0f; quat_[1] = 0.0f; quat_[2] = 0.0f; quat_[3] = 0.0f;  // 单位四元数
                 std::fill(ang_vel_.begin(), ang_vel_.end(), 0.0f);
                 std::fill(active_ctx_->input_buffer.begin(), active_ctx_->input_buffer.end(), 0.0f);
                 std::fill(active_ctx_->output_buffer.begin(), active_ctx_->output_buffer.end(), 0.0f);
@@ -350,26 +390,80 @@ void InferenceNode::subs_joint_state_callback(const std::shared_ptr<sensor_msgs:
 void InferenceNode::sensor_imu_callback(const std::shared_ptr<sensor_msgs::msg::Imu> msg){
     std::lock_guard<std::mutex> lock(imu_mutex_);
     // 更新IMU数据缓存
+    // 四元数直接使用（不需要滤波）
     quat_[0] = msg->orientation.w;
     quat_[1] = msg->orientation.x;
     quat_[2] = msg->orientation.y;
     quat_[3] = msg->orientation.z;
-    ang_vel_[0] = msg->angular_velocity.x;
-    ang_vel_[1] = msg->angular_velocity.y;
-    ang_vel_[2] = msg->angular_velocity.z;
+    
+    // 角速度使用低通滤波（与训练脚本一致）
+    // gyro_alpha_ * new_value + (1 - gyro_alpha_) * old_value
+    ang_vel_[0] = gyro_alpha_ * msg->angular_velocity.x + (1 - gyro_alpha_) * ang_vel_[0];
+    ang_vel_[1] = gyro_alpha_ * msg->angular_velocity.y + (1 - gyro_alpha_) * ang_vel_[1];
+    ang_vel_[2] = gyro_alpha_ * msg->angular_velocity.z + (1 - gyro_alpha_) * ang_vel_[2];
 }
 
 void InferenceNode::sensor_joint_state_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg){
     std::lock_guard<std::mutex> lock(motor_mutex_);
     // 更新电机状态缓存
-    size_t msg_size = std::min(msg->position.size(), static_cast<size_t>(joint_num_));
-    for (size_t i = 0; i < msg_size; i++) {
-        joint_obs_[i] = msg->position[i];
-        if (i < msg->velocity.size()) {
-            joint_obs_[joint_num_ + i] = msg->velocity[i];
+    // 通过关节名称匹配，而不是按索引（因为 sim_mujoco 的关节顺序可能与 inference_node 期望的顺序不一致）
+    if (msg->name.size() != msg->position.size()) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                            "sensor_joint_state_callback: joint name size (%zu) != position size (%zu), using index matching",
+                            msg->name.size(), msg->position.size());
+        // 回退到索引匹配
+        size_t msg_size = std::min(msg->position.size(), static_cast<size_t>(joint_num_));
+        for (size_t i = 0; i < msg_size; i++) {
+            // 检查关节限制
+            if (i < joint_limits_lower_.size() && i < joint_limits_upper_.size()) {
+                if (msg->position[i] > joint_limits_upper_[i] || msg->position[i] < joint_limits_lower_[i]) {
+                    is_running_.store(false);
+                    RCLCPP_WARN(this->get_logger(), "Joint %zu out of limits [%.3f, %.3f], current: %.3f, inference paused!", 
+                               i, joint_limits_lower_[i], joint_limits_upper_[i], msg->position[i]);
+                    return;
+                }
+            }
+            joint_obs_[i] = msg->position[i];
+            if (i < msg->velocity.size()) {
+                joint_obs_[joint_num_ + i] = msg->velocity[i];
+            }
+            if (i < msg->effort.size()) {
+                joint_torques_[i] = msg->effort[i];
+            }
         }
-        if (i < msg->effort.size()) {
-            joint_torques_[i] = msg->effort[i];
+        return;
+    }
+    
+    // 通过名称匹配：为每个 inference_node 期望的关节名称找到对应的值
+    for (size_t i = 0; i < static_cast<size_t>(joint_num_) && i < joint_names_.size(); i++) {
+        const std::string& expected_name = joint_names_[i];
+        // 在消息中查找匹配的关节名称
+        bool found = false;
+        for (size_t j = 0; j < msg->name.size(); j++) {
+            if (msg->name[j] == expected_name) {
+                // 检查关节限制
+                if (i < joint_limits_lower_.size() && i < joint_limits_upper_.size()) {
+                    if (msg->position[j] > joint_limits_upper_[i] || msg->position[j] < joint_limits_lower_[i]) {
+                        is_running_.store(false);
+                        RCLCPP_WARN(this->get_logger(), "Joint '%s' (index %zu) out of limits [%.3f, %.3f], current: %.3f, inference paused!", 
+                                   expected_name.c_str(), i, joint_limits_lower_[i], joint_limits_upper_[i], msg->position[j]);
+                        return;
+                    }
+                }
+                joint_obs_[i] = msg->position[j];
+                if (j < msg->velocity.size()) {
+                    joint_obs_[joint_num_ + i] = msg->velocity[j];
+                }
+                if (j < msg->effort.size()) {
+                    joint_torques_[i] = msg->effort[j];
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                "sensor_joint_state_callback: joint '%s' not found in message", expected_name.c_str());
         }
     }
 }
@@ -458,24 +552,8 @@ void InferenceNode::init_motors_srv(const std::shared_ptr<std_srvs::srv::Trigger
         init_motors();
         response->success = true;
         response->message = "Motors initialized successfully";
-        
-        // 在 simulator 模式下，自动启动推理（如果尚未运行）
-        if (simulator_mode_ && !is_running_.load()) {
-            // 确保所有资源都已初始化
-            if (!joint_command_publisher_) {
-                RCLCPP_WARN(this->get_logger(), "Cannot auto-start inference: joint_command_publisher_ not initialized");
-                response->message += ". Warning: Cannot auto-start inference (publisher not ready)";
-            } else if (act_.empty() || joint_obs_.empty()) {
-                RCLCPP_WARN(this->get_logger(), "Cannot auto-start inference: arrays not initialized (act_.size()=%zu, joint_obs_.size()=%zu)", 
-                           act_.size(), joint_obs_.size());
-                response->message += ". Warning: Cannot auto-start inference (arrays not ready)";
-            } else {
-                // 短暂延迟，确保所有回调都已处理
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                is_running_.store(true);
-                response->message += ". Inference started automatically (simulator mode)";
-                RCLCPP_INFO(this->get_logger(), "Inference started automatically after motors initialization (simulator mode)");
-            }
+        if (simulator_mode_ && is_running_.load()) {
+            response->message += ". Inference started automatically (simulator mode)";
         }
     } catch (const std::exception& e) {
         response->success = false;
@@ -501,7 +579,7 @@ void InferenceNode::deinit_motors_srv(const std::shared_ptr<std_srvs::srv::Trigg
 }
 
 void InferenceNode::start_inference_srv(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
-                                        std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+                                       std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
     if (is_running_.load()) {
         response->success = false;
         response->message = "Inference is already running!";
@@ -533,7 +611,12 @@ void InferenceNode::publish_joint_states() {
     auto msg = sensor_msgs::msg::JointState();
     msg.header.stamp = this->now();
     for (int i = 0; i < joint_num_; i++) {
-        msg.name.push_back("joint_" + std::to_string(i+1));
+        // 使用实际的关节名称（如果可用），否则使用通用名称
+        if (static_cast<size_t>(i) < joint_names_.size()) {
+            msg.name.push_back(joint_names_[i]);
+        } else {
+            msg.name.push_back("joint_" + std::to_string(i+1));
+        }
         msg.position.push_back(joint_obs_[i]);
         msg.velocity.push_back(joint_obs_[joint_num_ + i]);
         msg.effort.push_back(joint_torques_[i]);
@@ -542,13 +625,36 @@ void InferenceNode::publish_joint_states() {
 }
 
 void InferenceNode::publish_action() {
+    // 静态计数器，用于打印前3个周期的调试信息
+    static int publish_action_count = 0;
+    publish_action_count++;
+    
     auto msg = sensor_msgs::msg::JointState();
     msg.header.stamp = this->now();
     for (int i = 0; i < joint_num_; i++) {
-        msg.name.push_back("action_" + std::to_string(i+1));
+        // 使用实际的关节名称（如果可用），否则使用通用名称
+        if (static_cast<size_t>(i) < joint_names_.size()) {
+            msg.name.push_back(joint_names_[i]);
+        } else {
+            msg.name.push_back("action_" + std::to_string(i+1));
+        }
         msg.position.push_back(act_[i]);
     }
     action_publisher_->publish(msg);
+    
+    // 打印前3个周期的 /action 话题值（前5个关节）
+    if (publish_action_count <= 3) {
+        RCLCPP_INFO(this->get_logger(), "=== publish_action() /action topic Cycle %d ===", publish_action_count);
+        size_t print_count = std::min(static_cast<size_t>(5), static_cast<size_t>(joint_num_));
+        for (size_t i = 0; i < print_count; i++) {
+            std::string joint_name = (i < joint_names_.size()) ? joint_names_[i] : ("joint_" + std::to_string(i + 1));
+            RCLCPP_INFO(this->get_logger(), "  [%zu] %s: act_[i]=%.4f (absolute position, after adding joint_default_angle)", 
+                       i, joint_name.c_str(), act_[i]);
+        }
+        if (static_cast<size_t>(joint_num_) > 5) {
+            RCLCPP_INFO(this->get_logger(), "  ... (showing first 5 joints, total %d joints)", joint_num_);
+        }
+    }
 }
 
 void InferenceNode::publish_imu() {

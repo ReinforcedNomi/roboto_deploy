@@ -5,8 +5,8 @@
 
 twist_mux:
   ros__parameters:
-    # 输出话题
-    cmd_vel_out: "/cmd_vel_mux"
+    # 输出话题（直接输出到 /cmd_vel，供 inference_node 使用）
+    cmd_vel_out: "/cmd_vel"
     
     # 发布频率 (Hz)
     publish_stamped_twist: false

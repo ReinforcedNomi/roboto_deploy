@@ -106,6 +106,7 @@ class InferenceNode : public rclcpp::Node {
         motion_vel_ = std::vector<float>(joint_num_, 0.0);
         cmd_vel_ = std::vector<float>(3, 0.0);
         quat_ = std::vector<float>(4, 0.0);
+        quat_[0] = 1.0f;  // 单位四元数 (w,x,y,z)，首帧 IMU 未到时 gravity_b = (0,0,-1)
         ang_vel_ = std::vector<float>(3, 0.0);
         act_ = std::vector<float>(joint_num_, 0.0);
         last_act_ = std::vector<float>(joint_num_, 0.0);
@@ -251,6 +252,8 @@ class InferenceNode : public rclcpp::Node {
     float action_scale_, clip_actions_;
     std::vector<long int> usd2urdf_, motor_id_, motor_model_, motor_num_, close_chain_motor_id_, motor_sign_;
     std::vector<double> kp_, kd_, joint_default_angle_, joint_limits_, clip_cmd_;
+    std::vector<double> joint_limits_lower_, joint_limits_upper_;  // 从 joint_limits_ 提取的上下限
+    std::vector<std::string> joint_names_;  // 关节名称列表（按URDF顺序）
     std::string motor_type_, imu_type_, motor_interface_type_, imu_interface_type_, imu_interface_;
     std::vector<std::string> motor_interface_;
     int master_id_offset_, imu_id_, baudrate_;

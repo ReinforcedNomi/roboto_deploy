@@ -131,7 +131,9 @@ class SimModule {
   array_t kp_;
   array_t kd_;
   array_t motor_torque_;
-  
+  /** 关节力矩上限 (Nm)，与 sim2sim tau_limit 一致，写入 ctrl 前裁剪 */
+  array_t tau_limit_;
+
   // 默认 PID 参数（当 JointState 消息中没有 stiffness/damping 时使用，或 motors.yaml 未提供时）
   double default_kp_ = 20.0;
   double default_kd_ = 1.0;

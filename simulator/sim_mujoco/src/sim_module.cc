@@ -131,7 +131,124 @@ bool SimModule::Start() {
   if (d_) {
     sim_->Load(m_, d_, filename_.data());
     const std::unique_lock<std::recursive_mutex> lock(sim_->mtx);
+    
+    // 首先填充 joint_names_，因为设置关节位置时需要用到关节名称
+    joint_names_.clear();
+    for (int i = 0; i < m_->njnt; ++i) {
+      if (m_->jnt_type[i] == mjJNT_FREE) {
+        continue;
+      }
+      const char* joint_name = mj_id2name(m_, mjOBJ_JOINT, i);
+      joint_names_.push_back(std::string(joint_name));
+    }
+    
+    // 打印关节顺序用于调试
+    RCLCPP_INFO(node_->get_logger(), "MuJoCo joint order (%zu joints):", joint_names_.size());
+    for (size_t i = 0; i < joint_names_.size(); ++i) {
+      if (i < 5 || i >= joint_names_.size() - 2 || joint_names_[i] == "right_ankle_pitch_joint") {
+        RCLCPP_INFO(node_->get_logger(), "  joint[%zu] = %s", i, joint_names_[i].c_str());
+      }
+    }
+    if (joint_names_.size() > 7) {
+      RCLCPP_INFO(node_->get_logger(), "  ... (showing first 5, right_ankle_pitch_joint, and last 2 joints)");
+    }
+    
+    // 设置初始关节角度为 joint_default_angle（站立姿态），与 sim2sim_atom01.py 一致
+    // Python: data.qpos[-cfg.robot_config.num_actions:] = cfg.robot_config.default_pos
+    // 然后立即执行: mujoco.mj_step(model, data)
+    // 避免从 XML 的 qpos0（可能不稳定）开始，导致重力作用下摔倒
+    // 注意：joint_default_angle 的顺序是按照 inference_node 的关节顺序（robot.yaml），
+    // 需要通过关节名称匹配来设置，而不是直接按索引
+    bool joint_default_angle_set = false;
+    try {
+      // robot.yaml 使用 /** 通配符命名空间，joint_default_angle 在所有命名空间下都可访问
+      // 先声明参数（如果不存在），然后读取
+      if (!node_->has_parameter("joint_default_angle")) {
+        node_->declare_parameter<std::vector<double>>("joint_default_angle", std::vector<double>{});
+        RCLCPP_INFO(node_->get_logger(), "Declared joint_default_angle parameter");
+      }
+      
+      // 列出所有参数用于调试
+      auto param_result = node_->list_parameters({}, 0);
+      bool found_joint_default = false;
+      for (const auto& name : param_result.names) {
+        if (name.find("joint_default") != std::string::npos) {
+          RCLCPP_INFO(node_->get_logger(), "Found parameter: %s", name.c_str());
+          found_joint_default = true;
+        }
+      }
+      if (!found_joint_default) {
+        RCLCPP_WARN(node_->get_logger(), "joint_default_angle parameter not found in node parameters (total: %zu)", param_result.names.size());
+      }
+      
+      if (node_->has_parameter("joint_default_angle")) {
+        std::vector<double> default_angles;
+        node_->get_parameter("joint_default_angle", default_angles);
+        RCLCPP_INFO(node_->get_logger(), "Successfully loaded joint_default_angle (%zu values)", default_angles.size());
+        
+        if (!default_angles.empty()) {
+          // inference_node 的关节顺序（与 robot.yaml 中的 joint_default_angle 顺序一致）
+          std::vector<std::string> inference_joint_names = {
+            "left_thigh_yaw_joint", "left_thigh_roll_joint", "left_thigh_pitch_joint",
+            "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+            "right_thigh_yaw_joint", "right_thigh_roll_joint", "right_thigh_pitch_joint",
+            "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+            "torso_joint", "left_arm_pitch_joint", "left_arm_roll_joint",
+            "left_arm_yaw_joint", "left_elbow_pitch_joint", "left_elbow_yaw_joint",
+            "right_arm_pitch_joint", "right_arm_roll_joint", "right_arm_yaw_joint",
+            "right_elbow_pitch_joint", "right_elbow_yaw_joint"
+          };
+          
+          if (default_angles.size() >= inference_joint_names.size()) {
+          // 通过名称匹配来设置关节位置
+          RCLCPP_INFO(node_->get_logger(), "Setting initial joint angles from joint_default_angle (%zu values, matching by name):", default_angles.size());
+          size_t matched_count = 0;
+          for (size_t i = 0; i < joint_names_.size(); ++i) {
+            const std::string& mujoco_joint_name = joint_names_[i];
+            // 在 inference_joint_names 中查找匹配的关节名称
+            bool found = false;
+            for (size_t j = 0; j < inference_joint_names.size(); ++j) {
+              if (inference_joint_names[j] == mujoco_joint_name) {
+                d_->qpos[7 + i] = default_angles[j];
+                matched_count++;
+                // 打印前几个关节和 right_ankle_pitch_joint 的值用于验证
+                if (i < 5 || i >= joint_names_.size() - 2 || mujoco_joint_name == "right_ankle_pitch_joint") {
+                  RCLCPP_INFO(node_->get_logger(), "  joint[%zu] (%s): qpos[%zu] = %.4f (from inference index %zu)", 
+                             i, mujoco_joint_name.c_str(), 7 + i, default_angles[j], j);
+                }
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              RCLCPP_WARN(node_->get_logger(), "  joint[%zu] (%s): not found in inference_joint_names, using XML default", 
+                         i, mujoco_joint_name.c_str());
+            }
+          }
+          if (joint_names_.size() > 7) {
+            RCLCPP_INFO(node_->get_logger(), "  ... (showing first 5, right_ankle_pitch_joint, and last 2 joints)");
+          }
+            RCLCPP_INFO(node_->get_logger(), "Matched %zu/%zu joints from joint_default_angle", matched_count, joint_names_.size());
+            joint_default_angle_set = true;
+          } else {
+            RCLCPP_WARN(node_->get_logger(), "joint_default_angle size (%zu) < inference_joint_names.size() (%zu), using XML default", 
+                       default_angles.size(), inference_joint_names.size());
+          }
+        } else {
+          RCLCPP_WARN(node_->get_logger(), "joint_default_angle is empty, using XML default qpos0");
+        }
+      } else {
+        RCLCPP_WARN(node_->get_logger(), "joint_default_angle parameter not found, using XML default qpos0");
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_WARN(node_->get_logger(), "Could not set initial joint angles: %s, using XML default", e.what());
+    }
+    
+    // 与 Python 脚本一致：设置 qpos 后立即执行一步 mj_step（应用重力等）
+    // Python: mujoco.mj_step(model, data)
     mj_forward(m_, d_);
+    mj_step(m_, d_);
+    
     const mjtNum mj_dt = m_->opt.timestep;
     int steps_per_cmd = static_cast<int>(std::round(dt_ / mj_dt));
     if (steps_per_cmd < 1) steps_per_cmd = 1;
@@ -146,15 +263,6 @@ bool SimModule::Start() {
     return false;
   }
 
-  joint_names_.clear();
-  for (int i = 0; i < m_->njnt; ++i) {
-    if (m_->jnt_type[i] == mjJNT_FREE) {
-      continue;
-    }
-    const char* joint_name = mj_id2name(m_, mjOBJ_JOINT, i);
-    joint_names_.push_back(std::string(joint_name));
-  }
-
   // init pid
   target_q_.resize(joint_names_.size());
   target_dq_.resize(joint_names_.size());
@@ -162,15 +270,34 @@ bool SimModule::Start() {
   kp_.resize(joint_names_.size());
   kd_.resize(joint_names_.size());
   motor_torque_.resize(joint_names_.size());
+  tau_limit_.resize(joint_names_.size());
+  tau_limit_.setConstant(200.0);  // 与 sim2sim tau_limit 一致，默认 200 Nm
+  
+  // 初始化 target_q_ 为零，避免未初始化值
+  target_q_.setZero();
+  target_dq_.setZero();
+  target_tq_.setZero();
 
   // 读取 motors.yaml 参数（如果可用）
   // 注意：motors.yaml 使用 /** 命名空间，参数应该在全局命名空间下
   try {
+    if (!node_->has_parameter("tau_limit")) {
+      node_->declare_parameter<std::vector<double>>("tau_limit", std::vector<double>{});
+    }
     if (!node_->has_parameter("kp")) {
       node_->declare_parameter<std::vector<double>>("kp", std::vector<double>{});
     }
     if (!node_->has_parameter("kd")) {
       node_->declare_parameter<std::vector<double>>("kd", std::vector<double>{});
+    }
+    // 读取 tau_limit（可选）
+    std::vector<double> tau_vec;
+    node_->get_parameter("tau_limit", tau_vec);
+    if (!tau_vec.empty()) {
+      for (size_t i = 0; i < std::min(tau_vec.size(), joint_names_.size()); ++i) {
+        tau_limit_(i) = tau_vec[i];
+      }
+      RCLCPP_INFO(node_->get_logger(), "Loaded tau_limit from config (%zu values)", tau_vec.size());
     }
     // 读取 kp, kd（PID 参数）
     std::vector<double> kp_vec;
@@ -196,11 +323,165 @@ bool SimModule::Start() {
       kd_.setConstant(default_kd_);
       RCLCPP_INFO(node_->get_logger(), "kd not found, using default (%.1f)", default_kd_);
     }
-  } catch (const std::exception& e) {
-    RCLCPP_WARN(node_->get_logger(), "Failed to read motors.yaml parameters: %s, using defaults", e.what());
-    kp_.setConstant(default_kp_);
-    kd_.setConstant(default_kd_);
-  }
+    } catch (const std::exception& e) {
+      RCLCPP_WARN(node_->get_logger(), "Failed to read motors.yaml parameters: %s, using defaults", e.what());
+      kp_.setConstant(default_kp_);
+      kd_.setConstant(default_kd_);
+    }
+    
+    // 设置初始目标位置为 joint_default_angle（用于 PID 控制）
+    // 这样即使没有收到命令，PID 控制器也会让机器人保持在初始位置
+    // 注意：需要通过名称匹配，因为 joint_default_angle 的顺序是按照 inference_node 的关节顺序
+    // robot.yaml 使用 /** 通配符命名空间，joint_default_angle 在所有命名空间下都可访问
+    // 先声明参数（如果不存在），然后读取
+    if (!node_->has_parameter("joint_default_angle")) {
+      node_->declare_parameter<std::vector<double>>("joint_default_angle", std::vector<double>{});
+    }
+    if (node_->has_parameter("joint_default_angle")) {
+      try {
+        std::vector<double> default_angles;
+        node_->get_parameter("joint_default_angle", default_angles);
+        
+        if (!default_angles.empty()) {
+          // inference_node 的关节顺序（与 robot.yaml 中的 joint_default_angle 顺序一致）
+          std::vector<std::string> inference_joint_names = {
+            "left_thigh_yaw_joint", "left_thigh_roll_joint", "left_thigh_pitch_joint",
+            "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+            "right_thigh_yaw_joint", "right_thigh_roll_joint", "right_thigh_pitch_joint",
+            "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+            "torso_joint", "left_arm_pitch_joint", "left_arm_roll_joint",
+            "left_arm_yaw_joint", "left_elbow_pitch_joint", "left_elbow_yaw_joint",
+            "right_arm_pitch_joint", "right_arm_roll_joint", "right_arm_yaw_joint",
+            "right_elbow_pitch_joint", "right_elbow_yaw_joint"
+          };
+          
+          if (default_angles.size() >= inference_joint_names.size()) {
+            // 通过名称匹配来设置 target_q_
+            size_t matched_count = 0;
+            for (size_t i = 0; i < joint_names_.size(); ++i) {
+              const std::string& mujoco_joint_name = joint_names_[i];
+              // 在 inference_joint_names 中查找匹配的关节名称
+              bool found = false;
+              for (size_t j = 0; j < inference_joint_names.size(); ++j) {
+                if (inference_joint_names[j] == mujoco_joint_name) {
+                  target_q_(i) = default_angles[j];
+                  target_dq_(i) = 0.0;
+                  target_tq_(i) = 0.0;
+                  matched_count++;
+                  found = true;
+                  break;
+                }
+              }
+              if (!found) {
+                // 如果找不到匹配的关节，设置为 0
+                target_q_(i) = 0.0;
+                target_dq_(i) = 0.0;
+                target_tq_(i) = 0.0;
+              }
+            }
+            // 计算初始控制力矩（PID 控制）
+            array_t q = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
+            array_t dq = Eigen::Map<array_t>(d_->qvel + 6, joint_names_.size());
+            
+            // 打印 right_ankle_pitch_joint 的调试信息
+            for (size_t i = 0; i < joint_names_.size(); ++i) {
+              if (joint_names_[i] == "right_ankle_pitch_joint") {
+                RCLCPP_INFO(node_->get_logger(), "right_ankle_pitch_joint: q=%.4f, target_q_=%.4f, kp=%.2f, kd=%.2f", 
+                           q(i), target_q_(i), kp_(i), kd_(i));
+                break;
+              }
+            }
+            
+            motor_torque_ = target_tq_ + (target_q_ - q) * kp_ + (target_dq_ - dq) * kd_;
+            motor_torque_ = motor_torque_.cwiseMax(-tau_limit_).cwiseMin(tau_limit_);
+            d_->ctrl = motor_torque_.data();
+            RCLCPP_INFO(node_->get_logger(), "Set initial target_q_ to joint_default_angle for PID control (matched %zu/%zu joints)", 
+                       matched_count, joint_names_.size());
+          } else {
+            RCLCPP_WARN(node_->get_logger(), "joint_default_angle size (%zu) < inference_joint_names.size() (%zu), using default 0", 
+                       default_angles.size(), inference_joint_names.size());
+          }
+        } else {
+          RCLCPP_WARN(node_->get_logger(), "joint_default_angle is empty, using default 0");
+        }
+      } catch (const std::exception& e) {
+        RCLCPP_WARN(node_->get_logger(), "Could not set initial target_q_: %s", e.what());
+      }
+    }
+    
+    // 运行几步仿真来稳定状态（避免重力作用下立即摔倒）
+    const mjtNum mj_dt_stab = m_->opt.timestep;
+    int stabilization_steps = static_cast<int>(std::round(0.1 / mj_dt_stab));  // 稳定 0.1 秒
+    if (stabilization_steps < 1) stabilization_steps = 1;
+    
+    // 记录稳定步骤前的关节位置
+    array_t q_before = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
+    for (size_t i = 0; i < joint_names_.size(); ++i) {
+      if (joint_names_[i] == "right_ankle_pitch_joint") {
+        RCLCPP_INFO(node_->get_logger(), "Before stabilization: right_ankle_pitch_joint q=%.4f, target_q_=%.4f", 
+                   q_before(i), target_q_(i));
+        break;
+      }
+    }
+    
+    for (int i = 0; i < stabilization_steps; ++i) {
+      ComputeCtrlFromState();
+      mj_step(m_, d_);
+    }
+    
+    // 记录稳定步骤后的关节位置，并检查是否超出 MuJoCo 模型定义的关节限制
+    array_t q_after = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
+    bool joint_out_of_range = false;
+    for (size_t i = 0; i < joint_names_.size(); ++i) {
+      // 获取 MuJoCo 模型中关节的限制范围
+      // 注意：joint_names_ 中的索引 i 对应 MuJoCo 模型中的关节索引
+      // 需要找到对应的 MuJoCo 关节 ID
+      int mujoco_joint_idx = -1;
+      for (int j = 0; j < m_->njnt; ++j) {
+        if (m_->jnt_type[j] == mjJNT_FREE) continue;
+        const char* jnt_name = mj_id2name(m_, mjOBJ_JOINT, j);
+        if (jnt_name && std::string(jnt_name) == joint_names_[i]) {
+          mujoco_joint_idx = j;
+          break;
+        }
+      }
+      
+      if (mujoco_joint_idx >= 0 && m_->jnt_range) {
+        mjtNum range_min = m_->jnt_range[2 * mujoco_joint_idx];
+        mjtNum range_max = m_->jnt_range[2 * mujoco_joint_idx + 1];
+        if (q_after(i) < range_min || q_after(i) > range_max) {
+          // 如果超出限制，将其限制在范围内
+          mjtNum clamped_value = std::max(range_min, std::min(range_max, static_cast<mjtNum>(q_after(i))));
+          d_->qpos[7 + i] = clamped_value;
+          q_after(i) = clamped_value;
+          joint_out_of_range = true;
+          RCLCPP_WARN(node_->get_logger(), "Joint '%s' (index %zu) out of MuJoCo range [%.3f, %.3f], clamped to %.3f", 
+                     joint_names_[i].c_str(), i, range_min, range_max, clamped_value);
+        }
+      }
+      
+      if (joint_names_[i] == "right_ankle_pitch_joint" || joint_names_[i] == "left_ankle_roll_joint") {
+        RCLCPP_INFO(node_->get_logger(), "After %d stabilization steps: %s q=%.4f, target_q_=%.4f (diff=%.4f)", 
+                   stabilization_steps, joint_names_[i].c_str(), q_after(i), target_q_(i), q_after(i) - target_q_(i));
+      }
+    }
+    if (joint_out_of_range) {
+      // 如果修改了关节位置，需要更新动力学状态
+      mj_forward(m_, d_);
+      RCLCPP_WARN(node_->get_logger(), "Some joints were out of range after stabilization, clamped to valid range and updated dynamics");
+    }
+    
+    // 发布初始状态（在稳定后）
+    // 这样 inference_node 可以立即收到正确的初始关节位置
+    sensor_msgs::msg::Imu imu_data_msg;
+    sensor_msgs::msg::JointState joint_states_msg;
+    ReadSensorData(imu_data_msg, joint_states_msg);
+    auto now = node_->now();
+    imu_data_msg.header.stamp = now;
+    joint_states_msg.header.stamp = now;
+    imu_data_pub_->publish(imu_data_msg);
+    joint_state_pub_->publish(joint_states_msg);
+    RCLCPP_INFO(node_->get_logger(), "Published initial state with joint_default_angle (after %d stabilization steps)", stabilization_steps);
 
   // 查找 IMU 传感器索引（通过名称，避免硬编码索引）
   imu_quat_id_ = mj_name2id(m_, mjOBJ_SENSOR, "orientation");
@@ -470,12 +751,17 @@ void SimModule::WriteMotorCmd(const sensor_msgs::msg::JointState& cmd) {
       d_->ctrl[i] += ctrl_noise_[i];
     }
   }
+  // 与 sim2sim 一致：力矩限幅 ±tau_limit
+  for (int i = 0; i < m_->nu && i < tau_limit_.size(); ++i) {
+    d_->ctrl[i] = std::max(-tau_limit_(i), std::min(tau_limit_(i), d_->ctrl[i]));
+  }
 }
 
 void SimModule::ComputeCtrlFromState() {
   array_t q = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
   array_t dq = Eigen::Map<array_t>(d_->qvel + 6, joint_names_.size());
   motor_torque_ = target_tq_ + (target_q_ - q) * kp_ + (target_dq_ - dq) * kd_;
+  motor_torque_ = motor_torque_.cwiseMax(-tau_limit_).cwiseMin(tau_limit_);
   d_->ctrl = motor_torque_.data();
 }
 

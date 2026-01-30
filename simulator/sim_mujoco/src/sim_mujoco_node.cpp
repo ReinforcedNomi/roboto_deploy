@@ -23,45 +23,33 @@ int main(int argc, char** argv) {
     // 创建 SimModule 实例（传入节点指针）
     auto sim_module = std::make_unique<sim_mujoco::sim_module::SimModule>(node.get());
     
-    // 声明并获取 config_file 参数（使用 node 而不是 sim_module）
-    node->declare_parameter<std::string>("config_file", "");
-    std::string config_file = node->get_parameter("config_file").as_string();
-    
-    // 如果参数为空，使用默认配置文件路径
-    if (config_file.empty()) {
-      try {
-        std::string package_share_dir = ament_index_cpp::get_package_share_directory("sim_mujoco");
-        // 尝试多个可能的路径（根据 CMakeLists.txt 的安装配置）
-        std::vector<std::string> config_paths = {
-          package_share_dir + "/sim_x1.yaml",        // 直接安装到 share/sim_mujoco/
-          package_share_dir + "/cfg/sim_x1.yaml"     // 如果安装在 cfg/ 子目录
-        };
-        bool found = false;
+    // 查找默认配置文件路径（用于解析相对路径，如 model_file）
+    std::string config_file;
+    try {
+      std::string package_share_dir = ament_index_cpp::get_package_share_directory("sim_mujoco");
+      // 尝试多个可能的路径（根据 CMakeLists.txt 的安装配置）
+      std::vector<std::string> config_paths = {
+        package_share_dir + "/cfg/sim_x1.yaml",     // 如果安装在 cfg/ 子目录
+        package_share_dir + "/sim_x1.yaml"          // 直接安装到 share/sim_mujoco/
+      };
+      bool found = false;
+      for (const auto& path : config_paths) {
+        if (std::filesystem::exists(path)) {
+          config_file = path;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        RCLCPP_ERROR(node->get_logger(), "Config file not found in any expected location:");
         for (const auto& path : config_paths) {
-          if (std::filesystem::exists(path)) {
-            config_file = path;
-            found = true;
-            break;
-          }
+          RCLCPP_ERROR(node->get_logger(), "  - %s", path.c_str());
         }
-        if (!found) {
-          RCLCPP_ERROR(node->get_logger(), "Config file not found in any expected location:");
-          for (const auto& path : config_paths) {
-            RCLCPP_ERROR(node->get_logger(), "  - %s", path.c_str());
-          }
-          rclcpp::shutdown();
-          return 1;
-        }
-      } catch (const std::exception& e) {
-        RCLCPP_ERROR(node->get_logger(), "Failed to get package share directory: %s", e.what());
         rclcpp::shutdown();
         return 1;
       }
-    }
-    
-    // 检查配置文件是否存在
-    if (!std::filesystem::exists(config_file)) {
-      RCLCPP_ERROR(node->get_logger(), "Config file not found: %s", config_file.c_str());
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(node->get_logger(), "Failed to get package share directory: %s", e.what());
       rclcpp::shutdown();
       return 1;
     }
