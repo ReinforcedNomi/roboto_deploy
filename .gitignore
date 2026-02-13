@@ -63,3 +63,6 @@ MUJOCO_LOG.TXT
 mjmodel.xml
 mjmodel.mjb
 rosbag2*
+MJDATA.TXT
+*.pyc
+.cursor/*

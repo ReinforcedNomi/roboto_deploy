@@ -1,7 +1,13 @@
+// sim_module.cc 与 sim2sim_atom01_onnx.py 对齐说明：
+// - 模型：mj_loadXML 后 m_->opt.timestep = dt_（配置），与 Python model.opt.timestep = cfg.sim_config.dt 一致。
+// - 初始 qpos：joint_default_angle 按索引直接写入 d_->qpos[7:]，与 Python data.qpos[-num_actions:]=default_pos 一致。
+// - 控制：推理节点已按 usd2urdf 转为 MuJoCo 序发布；每条 joint_command 触发 WriteMotorCmd（直接 target_q_(i)=cmd.position[i]）-> PD -> 限幅 -> d_->ctrl -> mj_step。
+// - 观测：ReadSensorData 发布 joint_states（position/velocity = d_->qpos+7、d_->qvel+6，MuJoCo 序）；inference 按索引拷贝到 joint_obs_（与 Python q=d_->qpos[-num_actions:] 一致）。
 
 #include "sim_module/sim_module.h"
 #include <yaml-cpp/yaml.h>
 #include <cmath>
+#include <chrono>
 
 namespace sim_mujoco::sim_module {
 
@@ -119,6 +125,7 @@ bool SimModule::Start() {
     mju::strcpy_arr(sim_->load_error, loadError);
     if (m_) {
       const std::unique_lock<std::recursive_mutex> lock(sim_->mtx);
+      m_->opt.timestep = dt_;
       d_ = mj_makeData(m_);
     }
     is_render_thread_running_ = true;
@@ -152,90 +159,29 @@ bool SimModule::Start() {
     if (joint_names_.size() > 7) {
       RCLCPP_INFO(node_->get_logger(), "  ... (showing first 5, right_ankle_pitch_joint, and last 2 joints)");
     }
-    
-    // 设置初始关节角度为 joint_default_angle（站立姿态），与 sim2sim_atom01.py 一致
-    // Python: data.qpos[-cfg.robot_config.num_actions:] = cfg.robot_config.default_pos
-    // 然后立即执行: mujoco.mj_step(model, data)
-    // 避免从 XML 的 qpos0（可能不稳定）开始，导致重力作用下摔倒
-    // 注意：joint_default_angle 的顺序是按照 inference_node 的关节顺序（robot.yaml），
-    // 需要通过关节名称匹配来设置，而不是直接按索引
+
+    // 设置初始关节角度为 joint_default_angle（与 Python 一致：按索引）
+    // Python: data.qpos[-num_actions:] = default_pos
     bool joint_default_angle_set = false;
     try {
-      // robot.yaml 使用 /** 通配符命名空间，joint_default_angle 在所有命名空间下都可访问
-      // 先声明参数（如果不存在），然后读取
       if (!node_->has_parameter("joint_default_angle")) {
         node_->declare_parameter<std::vector<double>>("joint_default_angle", std::vector<double>{});
-        RCLCPP_INFO(node_->get_logger(), "Declared joint_default_angle parameter");
       }
-      
-      // 列出所有参数用于调试
-      auto param_result = node_->list_parameters({}, 0);
-      bool found_joint_default = false;
-      for (const auto& name : param_result.names) {
-        if (name.find("joint_default") != std::string::npos) {
-          RCLCPP_INFO(node_->get_logger(), "Found parameter: %s", name.c_str());
-          found_joint_default = true;
-        }
-      }
-      if (!found_joint_default) {
-        RCLCPP_WARN(node_->get_logger(), "joint_default_angle parameter not found in node parameters (total: %zu)", param_result.names.size());
-      }
-      
       if (node_->has_parameter("joint_default_angle")) {
         std::vector<double> default_angles;
         node_->get_parameter("joint_default_angle", default_angles);
-        RCLCPP_INFO(node_->get_logger(), "Successfully loaded joint_default_angle (%zu values)", default_angles.size());
-        
-        if (!default_angles.empty()) {
-          // inference_node 的关节顺序（与 robot.yaml 中的 joint_default_angle 顺序一致）
-          std::vector<std::string> inference_joint_names = {
-            "left_thigh_yaw_joint", "left_thigh_roll_joint", "left_thigh_pitch_joint",
-            "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
-            "right_thigh_yaw_joint", "right_thigh_roll_joint", "right_thigh_pitch_joint",
-            "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
-            "torso_joint", "left_arm_pitch_joint", "left_arm_roll_joint",
-            "left_arm_yaw_joint", "left_elbow_pitch_joint", "left_elbow_yaw_joint",
-            "right_arm_pitch_joint", "right_arm_roll_joint", "right_arm_yaw_joint",
-            "right_elbow_pitch_joint", "right_elbow_yaw_joint"
-          };
-          
-          if (default_angles.size() >= inference_joint_names.size()) {
-          // 通过名称匹配来设置关节位置
-          RCLCPP_INFO(node_->get_logger(), "Setting initial joint angles from joint_default_angle (%zu values, matching by name):", default_angles.size());
-          size_t matched_count = 0;
-          for (size_t i = 0; i < joint_names_.size(); ++i) {
-            const std::string& mujoco_joint_name = joint_names_[i];
-            // 在 inference_joint_names 中查找匹配的关节名称
-            bool found = false;
-            for (size_t j = 0; j < inference_joint_names.size(); ++j) {
-              if (inference_joint_names[j] == mujoco_joint_name) {
-                d_->qpos[7 + i] = default_angles[j];
-                matched_count++;
-                // 打印前几个关节和 right_ankle_pitch_joint 的值用于验证
-                if (i < 5 || i >= joint_names_.size() - 2 || mujoco_joint_name == "right_ankle_pitch_joint") {
-                  RCLCPP_INFO(node_->get_logger(), "  joint[%zu] (%s): qpos[%zu] = %.4f (from inference index %zu)", 
-                             i, mujoco_joint_name.c_str(), 7 + i, default_angles[j], j);
-                }
-                found = true;
-                break;
-              }
-            }
-            if (!found) {
-              RCLCPP_WARN(node_->get_logger(), "  joint[%zu] (%s): not found in inference_joint_names, using XML default", 
-                         i, mujoco_joint_name.c_str());
-            }
+        const size_t n = joint_names_.size();
+        if (!default_angles.empty() && default_angles.size() >= n) {
+          for (size_t i = 0; i < n; ++i) {
+            d_->qpos[7 + i] = default_angles[i];
           }
-          if (joint_names_.size() > 7) {
-            RCLCPP_INFO(node_->get_logger(), "  ... (showing first 5, right_ankle_pitch_joint, and last 2 joints)");
-          }
-            RCLCPP_INFO(node_->get_logger(), "Matched %zu/%zu joints from joint_default_angle", matched_count, joint_names_.size());
-            joint_default_angle_set = true;
-          } else {
-            RCLCPP_WARN(node_->get_logger(), "joint_default_angle size (%zu) < inference_joint_names.size() (%zu), using XML default", 
-                       default_angles.size(), inference_joint_names.size());
-          }
+          RCLCPP_INFO(node_->get_logger(), "Setting initial qpos from joint_default_angle by direct index (%zu joints)", n);
+          joint_default_angle_set = true;
         } else {
-          RCLCPP_WARN(node_->get_logger(), "joint_default_angle is empty, using XML default qpos0");
+          if (default_angles.empty())
+            RCLCPP_WARN(node_->get_logger(), "joint_default_angle is empty, using XML default qpos0");
+          else
+            RCLCPP_WARN(node_->get_logger(), "joint_default_angle size mismatch (need %zu), using XML default", n);
         }
       } else {
         RCLCPP_WARN(node_->get_logger(), "joint_default_angle parameter not found, using XML default qpos0");
@@ -249,11 +195,9 @@ bool SimModule::Start() {
     mj_forward(m_, d_);
     mj_step(m_, d_);
     
-    const mjtNum mj_dt = m_->opt.timestep;
-    int steps_per_cmd = static_cast<int>(std::round(dt_ / mj_dt));
-    if (steps_per_cmd < 1) steps_per_cmd = 1;
-    RCLCPP_INFO(node_->get_logger(), "  Steps per joint_command: %d (dt=%.4f s, mj timestep=%.4f s)",
-                steps_per_cmd, dt_, mj_dt);
+    // 加载时已设 m_->opt.timestep = dt_，每条 joint_command 对应 1 个 mj_step，此处仅打日志
+    RCLCPP_INFO(node_->get_logger(), "  Steps per joint_command: 1 (dt=timestep=%.4f s)",
+                m_->opt.timestep);
     free(ctrl_noise_);
     ctrl_noise_ = static_cast<mjtNum*>(malloc(sizeof(mjtNum)*m_->nu));
     mju_zero(ctrl_noise_, m_->nu);
@@ -329,80 +273,24 @@ bool SimModule::Start() {
       kd_.setConstant(default_kd_);
     }
     
-    // 设置初始目标位置为 joint_default_angle（用于 PID 控制）
-    // 这样即使没有收到命令，PID 控制器也会让机器人保持在初始位置
-    // 注意：需要通过名称匹配，因为 joint_default_angle 的顺序是按照 inference_node 的关节顺序
-    // robot.yaml 使用 /** 通配符命名空间，joint_default_angle 在所有命名空间下都可访问
-    // 先声明参数（如果不存在），然后读取
-    if (!node_->has_parameter("joint_default_angle")) {
-      node_->declare_parameter<std::vector<double>>("joint_default_angle", std::vector<double>{});
-    }
+    // 设置初始 target_q_ 为 joint_default_angle（与 Python 一致：按索引）
     if (node_->has_parameter("joint_default_angle")) {
       try {
         std::vector<double> default_angles;
         node_->get_parameter("joint_default_angle", default_angles);
-        
-        if (!default_angles.empty()) {
-          // inference_node 的关节顺序（与 robot.yaml 中的 joint_default_angle 顺序一致）
-          std::vector<std::string> inference_joint_names = {
-            "left_thigh_yaw_joint", "left_thigh_roll_joint", "left_thigh_pitch_joint",
-            "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
-            "right_thigh_yaw_joint", "right_thigh_roll_joint", "right_thigh_pitch_joint",
-            "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
-            "torso_joint", "left_arm_pitch_joint", "left_arm_roll_joint",
-            "left_arm_yaw_joint", "left_elbow_pitch_joint", "left_elbow_yaw_joint",
-            "right_arm_pitch_joint", "right_arm_roll_joint", "right_arm_yaw_joint",
-            "right_elbow_pitch_joint", "right_elbow_yaw_joint"
-          };
-          
-          if (default_angles.size() >= inference_joint_names.size()) {
-            // 通过名称匹配来设置 target_q_
-            size_t matched_count = 0;
-            for (size_t i = 0; i < joint_names_.size(); ++i) {
-              const std::string& mujoco_joint_name = joint_names_[i];
-              // 在 inference_joint_names 中查找匹配的关节名称
-              bool found = false;
-              for (size_t j = 0; j < inference_joint_names.size(); ++j) {
-                if (inference_joint_names[j] == mujoco_joint_name) {
-                  target_q_(i) = default_angles[j];
-                  target_dq_(i) = 0.0;
-                  target_tq_(i) = 0.0;
-                  matched_count++;
-                  found = true;
-                  break;
-                }
-              }
-              if (!found) {
-                // 如果找不到匹配的关节，设置为 0
-                target_q_(i) = 0.0;
-                target_dq_(i) = 0.0;
-                target_tq_(i) = 0.0;
-              }
-            }
-            // 计算初始控制力矩（PID 控制）
-            array_t q = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
-            array_t dq = Eigen::Map<array_t>(d_->qvel + 6, joint_names_.size());
-            
-            // 打印 right_ankle_pitch_joint 的调试信息
-            for (size_t i = 0; i < joint_names_.size(); ++i) {
-              if (joint_names_[i] == "right_ankle_pitch_joint") {
-                RCLCPP_INFO(node_->get_logger(), "right_ankle_pitch_joint: q=%.4f, target_q_=%.4f, kp=%.2f, kd=%.2f", 
-                           q(i), target_q_(i), kp_(i), kd_(i));
-                break;
-              }
-            }
-            
-            motor_torque_ = target_tq_ + (target_q_ - q) * kp_ + (target_dq_ - dq) * kd_;
-            motor_torque_ = motor_torque_.cwiseMax(-tau_limit_).cwiseMin(tau_limit_);
-            d_->ctrl = motor_torque_.data();
-            RCLCPP_INFO(node_->get_logger(), "Set initial target_q_ to joint_default_angle for PID control (matched %zu/%zu joints)", 
-                       matched_count, joint_names_.size());
-          } else {
-            RCLCPP_WARN(node_->get_logger(), "joint_default_angle size (%zu) < inference_joint_names.size() (%zu), using default 0", 
-                       default_angles.size(), inference_joint_names.size());
+        const size_t n = joint_names_.size();
+        if (!default_angles.empty() && default_angles.size() >= n) {
+          for (size_t i = 0; i < n; ++i) {
+            target_q_(i) = default_angles[i];
+            target_dq_(i) = 0.0;
+            target_tq_(i) = 0.0;
           }
-        } else {
-          RCLCPP_WARN(node_->get_logger(), "joint_default_angle is empty, using default 0");
+          array_t q = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
+          array_t dq = Eigen::Map<array_t>(d_->qvel + 6, joint_names_.size());
+          motor_torque_ = target_tq_ + (target_q_ - q) * kp_ + (target_dq_ - dq) * kd_;
+          motor_torque_ = motor_torque_.cwiseMax(-tau_limit_).cwiseMin(tau_limit_);
+          d_->ctrl = motor_torque_.data();
+          RCLCPP_INFO(node_->get_logger(), "Set initial target_q_ from joint_default_angle by direct index (%zu joints)", n);
         }
       } catch (const std::exception& e) {
         RCLCPP_WARN(node_->get_logger(), "Could not set initial target_q_: %s", e.what());
@@ -471,18 +359,6 @@ bool SimModule::Start() {
       RCLCPP_WARN(node_->get_logger(), "Some joints were out of range after stabilization, clamped to valid range and updated dynamics");
     }
     
-    // 发布初始状态（在稳定后）
-    // 这样 inference_node 可以立即收到正确的初始关节位置
-    sensor_msgs::msg::Imu imu_data_msg;
-    sensor_msgs::msg::JointState joint_states_msg;
-    ReadSensorData(imu_data_msg, joint_states_msg);
-    auto now = node_->now();
-    imu_data_msg.header.stamp = now;
-    joint_states_msg.header.stamp = now;
-    imu_data_pub_->publish(imu_data_msg);
-    joint_state_pub_->publish(joint_states_msg);
-    RCLCPP_INFO(node_->get_logger(), "Published initial state with joint_default_angle (after %d stabilization steps)", stabilization_steps);
-
   // 查找 IMU 传感器索引（通过名称，避免硬编码索引）
   imu_quat_id_ = mj_name2id(m_, mjOBJ_SENSOR, "orientation");
   imu_gyro_id_ = mj_name2id(m_, mjOBJ_SENSOR, "angular-velocity");
@@ -496,10 +372,6 @@ bool SimModule::Start() {
                 "Some IMU sensors not found: quat_id=%d, gyro_id=%d, accel_id=%d. "
                 "Will use fallback indices.", 
                 imu_quat_id_, imu_gyro_id_, imu_accel_id_);
-    // 如果找不到，使用默认值（向后兼容）
-    if (imu_quat_id_ < 0) imu_quat_id_ = 0;
-    if (imu_gyro_id_ < 0) imu_gyro_id_ = 4;
-    if (imu_accel_id_ < 0) imu_accel_id_ = 13;
   } else {
     RCLCPP_INFO(node_->get_logger(), 
                 "IMU sensors found: quat_id=%d (4 values: w,x,y,z), "
@@ -507,27 +379,42 @@ bool SimModule::Start() {
                 "site_id=%d", 
                 imu_quat_id_, imu_gyro_id_, imu_accel_id_, imu_site_id_);
     
-    // 验证传感器数据索引范围
-    if (imu_quat_id_ + 3 >= m_->nsensordata) {
-      RCLCPP_ERROR(node_->get_logger(), 
-                   "IMU quat sensor index out of range: %d+3=%d (max: %d)", 
-                   imu_quat_id_, imu_quat_id_ + 3, m_->nsensordata - 1);
+    // 验证传感器数据索引范围（注意：sensor_id 需先映射到 sensordata 起始地址 sensor_adr）
+    const int quat_adr = (imu_quat_id_ >= 0 && imu_quat_id_ < m_->nsensor) ? m_->sensor_adr[imu_quat_id_] : -1;
+    const int gyro_adr = (imu_gyro_id_ >= 0 && imu_gyro_id_ < m_->nsensor) ? m_->sensor_adr[imu_gyro_id_] : -1;
+    const int accel_adr = (imu_accel_id_ >= 0 && imu_accel_id_ < m_->nsensor) ? m_->sensor_adr[imu_accel_id_] : -1;
+    if (quat_adr < 0 || quat_adr + 3 >= m_->nsensordata) {
+      RCLCPP_ERROR(node_->get_logger(),
+                   "IMU quat sensor adr out of range: adr=%d (need adr+3, max: %d)",
+                   quat_adr, m_->nsensordata - 1);
     }
-    if (imu_gyro_id_ + 2 >= m_->nsensordata) {
-      RCLCPP_ERROR(node_->get_logger(), 
-                   "IMU gyro sensor index out of range: %d+2=%d (max: %d)", 
-                   imu_gyro_id_, imu_gyro_id_ + 2, m_->nsensordata - 1);
+    if (gyro_adr < 0 || gyro_adr + 2 >= m_->nsensordata) {
+      RCLCPP_ERROR(node_->get_logger(),
+                   "IMU gyro sensor adr out of range: adr=%d (need adr+2, max: %d)",
+                   gyro_adr, m_->nsensordata - 1);
     }
-    if (imu_accel_id_ + 2 >= m_->nsensordata) {
-      RCLCPP_ERROR(node_->get_logger(), 
-                   "IMU accel sensor index out of range: %d+2=%d (max: %d)", 
-                   imu_accel_id_, imu_accel_id_ + 2, m_->nsensordata - 1);
+    if (accel_adr < 0 || accel_adr + 2 >= m_->nsensordata) {
+      RCLCPP_ERROR(node_->get_logger(),
+                   "IMU accel sensor adr out of range: adr=%d (need adr+2, max: %d)",
+                   accel_adr, m_->nsensordata - 1);
     }
     if (imu_site_id_ < 0) {
       RCLCPP_WARN(node_->get_logger(), 
                   "IMU site not found, will use quaternion for gravity rotation");
     }
   }
+
+  // 发布初始状态（在稳定后，且 IMU 传感器索引解析后）
+  // 这样 inference_node 收到的第一帧 IMU 数据就是有效姿态，避免启动瞬间脏四元数污染观测
+  sensor_msgs::msg::Imu imu_data_msg;
+  sensor_msgs::msg::JointState joint_states_msg;
+  ReadSensorData(imu_data_msg, joint_states_msg);
+  auto now = node_->now();
+  imu_data_msg.header.stamp = now;
+  joint_states_msg.header.stamp = now;
+  imu_data_pub_->publish(imu_data_msg);
+  joint_state_pub_->publish(joint_states_msg);
+  RCLCPP_INFO(node_->get_logger(), "Published initial state with joint_default_angle (after %d stabilization steps)", stabilization_steps);
 
   RCLCPP_INFO(node_->get_logger(), "SimModule started successfully with %zu joints", joint_names_.size());
   return true;
@@ -561,33 +448,19 @@ void SimModule::Shutdown() {
 void SimModule::CmdCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
   sensor_msgs::msg::Imu imu_data_msg;
   sensor_msgs::msg::JointState joint_states_msg;
+  static int cmd_cb_count = 0;
+  cmd_cb_count++;
 
+  // 仅跳过启动后极短时间，避免首条命令在 sim 未就绪时注入；3s 过长会导致先启动 inference 时长时间无控制而摔倒
   auto elapsed = high_resolution_clock::now() - start_time_;
-  if (elapsed <= milliseconds(3000)) {
+  if (elapsed <= milliseconds(500)) {
     return;
   }
 
-  // 拒绝含 NaN 的命令，避免注入仿真导致整链 NaN
-  for (size_t i = 0; i < msg->position.size(); ++i) {
-    if (std::isnan(msg->position[i])) {
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                           "CmdCallback: joint_command position[%zu] is NaN, skipping", i);
-      return;
-    }
-  }
-
   const std::unique_lock<std::recursive_mutex> lock(sim_->mtx);
-  WriteMotorCmd(*msg);
-  // 每条 joint_command 持续 dt_ 秒，按 mj timestep 推进对应步数
-  const mjtNum mj_dt = m_->opt.timestep;
-  int steps = static_cast<int>(std::round(dt_ / mj_dt));
-  if (steps < 1) steps = 1;
-  for (int i = 0; i < steps; ++i) {
-    if (i > 0) ComputeCtrlFromState();
-    mj_step(m_, d_);
-  }
-
-  // 若多步后状态出现 NaN（发散/奇异），重置仿真并跳过本次发布，避免向 inference 传播 NaN
+  WriteMotorCmd(*msg);  // 已设置 target_q_、计算 PD、加噪声、限幅并写入 d_->ctrl（与 Python 一致）
+  // 加载时已设 m_->opt.timestep = dt_，每条 joint_command 对应 1 个 mj_step
+  mj_step(m_, d_);
   const size_t nj = joint_names_.size();
   bool state_nan = false;
   for (size_t i = 0; i < nj; ++i) {
@@ -599,7 +472,7 @@ void SimModule::CmdCallback(const sensor_msgs::msg::JointState::SharedPtr msg) {
   if (state_nan) {
     mj_resetData(m_, d_);
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
-                         "CmdCallback: state NaN after %d steps, reset sim and skip publish", steps);
+                         "CmdCallback: state NaN after step, reset sim and skip publish");
     return;
   }
 
@@ -621,44 +494,45 @@ void SimModule::ReadSensorData(sensor_msgs::msg::Imu& imu_data, sensor_msgs::msg
 
   // 使用动态查找的传感器索引（支持不同模型配置）
   // framequat 传感器输出4个值 (w, x, y, z)
-  if (imu_quat_id_ >= 0 && imu_quat_id_ + 3 < m_->nsensordata) {
-    imu_data.orientation.w = d_->sensordata[imu_quat_id_];
-    imu_data.orientation.x = d_->sensordata[imu_quat_id_ + 1];
-    imu_data.orientation.y = d_->sensordata[imu_quat_id_ + 2];
-    imu_data.orientation.z = d_->sensordata[imu_quat_id_ + 3];
-  } else {
-    // 回退到默认值（向后兼容）
-    imu_data.orientation.w = d_->sensordata[0];
-    imu_data.orientation.x = d_->sensordata[1];
-    imu_data.orientation.y = d_->sensordata[2];
-    imu_data.orientation.z = d_->sensordata[3];
-  }
+  const int quat_adr = (imu_quat_id_ >= 0 && imu_quat_id_ < m_->nsensor) ? m_->sensor_adr[imu_quat_id_] : -1;
+  const int gyro_adr = (imu_gyro_id_ >= 0 && imu_gyro_id_ < m_->nsensor) ? m_->sensor_adr[imu_gyro_id_] : -1;
+  const int accel_adr = (imu_accel_id_ >= 0 && imu_accel_id_ < m_->nsensor) ? m_->sensor_adr[imu_accel_id_] : -1;
 
-  // gyro 传感器输出3个值 (x, y, z)
-  if (imu_gyro_id_ >= 0 && imu_gyro_id_ + 2 < m_->nsensordata) {
-    imu_data.angular_velocity.x = d_->sensordata[imu_gyro_id_];
-    imu_data.angular_velocity.y = d_->sensordata[imu_gyro_id_ + 1];
-    imu_data.angular_velocity.z = d_->sensordata[imu_gyro_id_ + 2];
+  if (quat_adr >= 0 && quat_adr + 3 < m_->nsensordata) {
+    imu_data.orientation.w = d_->sensordata[quat_adr];
+    imu_data.orientation.x = d_->sensordata[quat_adr + 1];
+    imu_data.orientation.y = d_->sensordata[quat_adr + 2];
+    imu_data.orientation.z = d_->sensordata[quat_adr + 3];
   } else {
-    // 回退到默认值（向后兼容）
-    imu_data.angular_velocity.x = d_->sensordata[4];
-    imu_data.angular_velocity.y = d_->sensordata[5];
-    imu_data.angular_velocity.z = d_->sensordata[6];
+    // 传感器索引无效时使用安全默认姿态，避免发布未定义四元数
+    imu_data.orientation.w = 1.0;
+    imu_data.orientation.x = 0.0;
+    imu_data.orientation.y = 0.0;
+    imu_data.orientation.z = 0.0;
+  }
+  // gyro 传感器输出3个值 (x, y, z)
+  if (gyro_adr >= 0 && gyro_adr + 2 < m_->nsensordata) {
+    imu_data.angular_velocity.x = d_->sensordata[gyro_adr];
+    imu_data.angular_velocity.y = d_->sensordata[gyro_adr + 1];
+    imu_data.angular_velocity.z = d_->sensordata[gyro_adr + 2];
+  } else {
+    imu_data.angular_velocity.x = 0.0;
+    imu_data.angular_velocity.y = 0.0;
+    imu_data.angular_velocity.z = 0.0;
   }
 
   // accelerometer 传感器输出3个值 (x, y, z)
   // 注意：MuJoCo的accelerometer返回的是相对加速度（不包括重力）
   // 但真实IMU的加速度计包括重力，所以需要手动添加重力加速度
   double accel_x, accel_y, accel_z;
-  if (imu_accel_id_ >= 0 && imu_accel_id_ + 2 < m_->nsensordata) {
-    accel_x = d_->sensordata[imu_accel_id_];
-    accel_y = d_->sensordata[imu_accel_id_ + 1];
-    accel_z = d_->sensordata[imu_accel_id_ + 2];
+  if (accel_adr >= 0 && accel_adr + 2 < m_->nsensordata) {
+    accel_x = d_->sensordata[accel_adr];
+    accel_y = d_->sensordata[accel_adr + 1];
+    accel_z = d_->sensordata[accel_adr + 2];
   } else {
-    // 回退到默认值（向后兼容）
-    accel_x = d_->sensordata[13];
-    accel_y = d_->sensordata[14];
-    accel_z = d_->sensordata[15];
+    accel_x = 0.0;
+    accel_y = 0.0;
+    accel_z = 0.0;
   }
   
   // 将重力加速度（世界坐标系）转换到body frame并添加到线性加速度
@@ -709,40 +583,22 @@ void SimModule::ReadSensorData(sensor_msgs::msg::Imu& imu_data, sensor_msgs::msg
 }
 
 void SimModule::WriteMotorCmd(const sensor_msgs::msg::JointState& cmd) {
-  // 关节映射逻辑：直接按索引匹配
-  // inference_node 发布的 joint_1, joint_2, ... 就是 URDF 顺序（经过 usd2urdf 映射后）
-  // MuJoCo 模型的关节顺序和 URDF 顺序一致，直接按索引匹配
-  // joint_1 -> MuJoCo[0], joint_2 -> MuJoCo[1], ... joint_N -> MuJoCo[N-1]
-  
-  if (cmd.name.size() != joint_names_.size()) {
-    RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
-                         "Joint command size (%zu) doesn't match model joints (%zu)",
-                         cmd.name.size(), joint_names_.size());
-    return;
+  // 推理节点已按 usd2urdf 转为 MuJoCo 序发布，此处直接按索引映射：target_q_(i) = cmd.position[i]
+  const size_t n = std::min(joint_names_.size(), cmd.position.size());
+  for (size_t i = 0; i < n; ++i) {
+    target_q_(i) = static_cast<mjtNum>(cmd.position[i]);
+    target_dq_(i) = (i < cmd.velocity.size() && !cmd.velocity.empty()) ? static_cast<mjtNum>(cmd.velocity[i]) : 0.0;
+    target_tq_(i) = (i < cmd.effort.size() && !cmd.effort.empty()) ? static_cast<mjtNum>(cmd.effort[i]) : 0.0;
   }
-
-  // 处理每个关节：直接按索引匹配（仿真使用统一坐标系，不使用 motor_sign）
-  for (size_t ii = 0; ii < joint_names_.size(); ++ii) {
-    if (ii < cmd.position.size()) {
-      target_q_(ii) = cmd.position[ii];
-    } else {
-      target_q_(ii) = 0.0;
-    }
-    if (ii < cmd.velocity.size() && !cmd.velocity.empty()) {
-      target_dq_(ii) = cmd.velocity[ii];
-    } else {
-      target_dq_(ii) = 0.0;
-    }
-    if (ii < cmd.effort.size() && !cmd.effort.empty()) {
-      target_tq_(ii) = cmd.effort[ii];
-    } else {
-      target_tq_(ii) = 0.0;
-    }
+  for (size_t i = n; i < joint_names_.size(); ++i) {
+    target_q_(i) = 0.0;
+    target_dq_(i) = 0.0;
+    target_tq_(i) = 0.0;
   }
 
   ComputeCtrlFromState();
 
-  // 添加控制噪声（仅在新命令时加一次，多步内不再加）
+  // 与 Python 对齐：ctrl_noise_std=0 时只保留 ComputeCtrlFromState() 内的一次限幅。
   if (sim_->ctrl_noise_std) {
     mjtNum rate = mju_exp(-m_->opt.timestep / mju_max(sim_->ctrl_noise_rate, mjMINVAL));
     mjtNum scale = sim_->ctrl_noise_std * mju_sqrt(1-rate*rate);
@@ -750,17 +606,18 @@ void SimModule::WriteMotorCmd(const sensor_msgs::msg::JointState& cmd) {
       ctrl_noise_[i] = rate * ctrl_noise_[i] + scale * mju_standardNormal(nullptr);
       d_->ctrl[i] += ctrl_noise_[i];
     }
-  }
-  // 与 sim2sim 一致：力矩限幅 ±tau_limit
-  for (int i = 0; i < m_->nu && i < tau_limit_.size(); ++i) {
-    d_->ctrl[i] = std::max(-tau_limit_(i), std::min(tau_limit_(i), d_->ctrl[i]));
+    // 噪声可能导致越限，仅在开启噪声时做第二次限幅。
+    for (int i = 0; i < m_->nu && i < tau_limit_.size(); ++i) {
+      d_->ctrl[i] = std::max(-tau_limit_(i), std::min(tau_limit_(i), d_->ctrl[i]));
+    }
   }
 }
 
 void SimModule::ComputeCtrlFromState() {
   array_t q = Eigen::Map<array_t>(d_->qpos + 7, joint_names_.size());
   array_t dq = Eigen::Map<array_t>(d_->qvel + 6, joint_names_.size());
-  motor_torque_ = target_tq_ + (target_q_ - q) * kp_ + (target_dq_ - dq) * kd_;
+  array_t pos_err = target_q_ - q;
+  motor_torque_ = target_tq_ + pos_err * kp_ + (target_dq_ - dq) * kd_;
   motor_torque_ = motor_torque_.cwiseMax(-tau_limit_).cwiseMin(tau_limit_);
   d_->ctrl = motor_torque_.data();
 }

@@ -1,6 +1,7 @@
 #include "inference_node.hpp"
-#include <thread>
+#include <cmath>
 #include <chrono>
+#include <thread>
 
 void InferenceNode::load_config() {
     this->declare_parameter<std::string>("model_name", "1.onnx");
@@ -396,8 +397,7 @@ void InferenceNode::sensor_imu_callback(const std::shared_ptr<sensor_msgs::msg::
     quat_[2] = msg->orientation.y;
     quat_[3] = msg->orientation.z;
     
-    // 角速度使用低通滤波（与训练脚本一致）
-    // gyro_alpha_ * new_value + (1 - gyro_alpha_) * old_value
+    // 角速度：低通滤波 gyro_alpha_*new + (1-gyro_alpha_)*old；gyro_alpha=1 时为原始值，与 sim2sim_atom01_onnx.py 一致
     ang_vel_[0] = gyro_alpha_ * msg->angular_velocity.x + (1 - gyro_alpha_) * ang_vel_[0];
     ang_vel_[1] = gyro_alpha_ * msg->angular_velocity.y + (1 - gyro_alpha_) * ang_vel_[1];
     ang_vel_[2] = gyro_alpha_ * msg->angular_velocity.z + (1 - gyro_alpha_) * ang_vel_[2];
@@ -405,66 +405,20 @@ void InferenceNode::sensor_imu_callback(const std::shared_ptr<sensor_msgs::msg::
 
 void InferenceNode::sensor_joint_state_callback(const std::shared_ptr<sensor_msgs::msg::JointState> msg){
     std::lock_guard<std::mutex> lock(motor_mutex_);
-    // 更新电机状态缓存
-    // 通过关节名称匹配，而不是按索引（因为 sim_mujoco 的关节顺序可能与 inference_node 期望的顺序不一致）
-    if (msg->name.size() != msg->position.size()) {
-        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
-                            "sensor_joint_state_callback: joint name size (%zu) != position size (%zu), using index matching",
-                            msg->name.size(), msg->position.size());
-        // 回退到索引匹配
-        size_t msg_size = std::min(msg->position.size(), static_cast<size_t>(joint_num_));
-        for (size_t i = 0; i < msg_size; i++) {
-            // 检查关节限制
-            if (i < joint_limits_lower_.size() && i < joint_limits_upper_.size()) {
-                if (msg->position[i] > joint_limits_upper_[i] || msg->position[i] < joint_limits_lower_[i]) {
-                    is_running_.store(false);
-                    RCLCPP_WARN(this->get_logger(), "Joint %zu out of limits [%.3f, %.3f], current: %.3f, inference paused!", 
-                               i, joint_limits_lower_[i], joint_limits_upper_[i], msg->position[i]);
-                    return;
-                }
-            }
-            joint_obs_[i] = msg->position[i];
-            if (i < msg->velocity.size()) {
-                joint_obs_[joint_num_ + i] = msg->velocity[i];
-            }
-            if (i < msg->effort.size()) {
-                joint_torques_[i] = msg->effort[i];
-            }
+    // 与 Python 一致：假定 msg 的 position/velocity/effort 为 MuJoCo 关节序，按索引拷贝
+    size_t n = std::min(static_cast<size_t>(joint_num_), msg->position.size());
+    for (size_t i = 0; i < n; i++) {
+        joint_obs_[i] = static_cast<float>(msg->position[i]);
+        if (i < msg->velocity.size()) {
+            joint_obs_[joint_num_ + i] = static_cast<float>(msg->velocity[i]);
         }
-        return;
+        if (i < msg->effort.size()) {
+            joint_torques_[i] = static_cast<float>(msg->effort[i]);
+        }
     }
-    
-    // 通过名称匹配：为每个 inference_node 期望的关节名称找到对应的值
-    for (size_t i = 0; i < static_cast<size_t>(joint_num_) && i < joint_names_.size(); i++) {
-        const std::string& expected_name = joint_names_[i];
-        // 在消息中查找匹配的关节名称
-        bool found = false;
-        for (size_t j = 0; j < msg->name.size(); j++) {
-            if (msg->name[j] == expected_name) {
-                // 检查关节限制
-                if (i < joint_limits_lower_.size() && i < joint_limits_upper_.size()) {
-                    if (msg->position[j] > joint_limits_upper_[i] || msg->position[j] < joint_limits_lower_[i]) {
-                        is_running_.store(false);
-                        RCLCPP_WARN(this->get_logger(), "Joint '%s' (index %zu) out of limits [%.3f, %.3f], current: %.3f, inference paused!", 
-                                   expected_name.c_str(), i, joint_limits_lower_[i], joint_limits_upper_[i], msg->position[j]);
-                        return;
-                    }
-                }
-                joint_obs_[i] = msg->position[j];
-                if (j < msg->velocity.size()) {
-                    joint_obs_[joint_num_ + i] = msg->velocity[j];
-                }
-                if (j < msg->effort.size()) {
-                    joint_torques_[i] = msg->effort[j];
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
-                                "sensor_joint_state_callback: joint '%s' not found in message", expected_name.c_str());
-        }
+    if (n < static_cast<size_t>(joint_num_)) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                            "sensor_joint_state_callback: msg has %zu positions, expected %d (MuJoCo order)", n, joint_num_);
     }
 }
 
@@ -610,16 +564,17 @@ void InferenceNode::publish_joint_states() {
     }
     auto msg = sensor_msgs::msg::JointState();
     msg.header.stamp = this->now();
+    // joint_obs_ 为 MuJoCo 序，发布时按 policy 序：name[i]=joint_names_[i], position[i]=joint_obs_[usd2urdf_[i]]
     for (int i = 0; i < joint_num_; i++) {
-        // 使用实际的关节名称（如果可用），否则使用通用名称
         if (static_cast<size_t>(i) < joint_names_.size()) {
             msg.name.push_back(joint_names_[i]);
         } else {
             msg.name.push_back("joint_" + std::to_string(i+1));
         }
-        msg.position.push_back(joint_obs_[i]);
-        msg.velocity.push_back(joint_obs_[joint_num_ + i]);
-        msg.effort.push_back(joint_torques_[i]);
+        int mj = (i < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[i] : i;
+        msg.position.push_back(joint_obs_[mj]);
+        msg.velocity.push_back(joint_obs_[joint_num_ + mj]);
+        msg.effort.push_back(joint_torques_[mj]);
     }
     joint_state_publisher_->publish(msg);
 }

@@ -233,7 +233,8 @@ void InferenceNode::apply_action() {
                 return;
             }
             
-            if (!close_chain_motor_id_.empty()){
+            // 仿真模式下不做闭链转力矩：sim_mujoco 期望全部关节为位置目标并自行 PD；闭链转力矩仅用于真实电机
+            if (!simulator_mode_ && !close_chain_motor_id_.empty()){
                 // 安全检查：确保 motor_target 大小足够
                 if (motor_target.size() < static_cast<size_t>(joint_num_)) {
                     RCLCPP_WARN_ONCE(this->get_logger(), "apply_action: motor_target size (%zu) < joint_num_ (%d)", 
@@ -244,10 +245,11 @@ void InferenceNode::apply_action() {
                 if (apply_count <= 3) {
                     RCLCPP_INFO(this->get_logger(), "=== Before process_close_chain (close chain joints) ===");
                     for (auto urdf_idx : close_chain_motor_id_) {
-                        if (urdf_idx >= 0 && static_cast<size_t>(urdf_idx) < motor_target.size() && 
+                        int mj = (urdf_idx >= 0 && urdf_idx < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[urdf_idx] : urdf_idx;
+                        if (mj >= 0 && static_cast<size_t>(mj) < motor_target.size() &&
                             static_cast<size_t>(urdf_idx) < joint_names_.size()) {
                             std::string joint_name = joint_names_[urdf_idx];
-                            RCLCPP_INFO(this->get_logger(), "  [%d] %s: motor_target=%.4f", urdf_idx, joint_name.c_str(), motor_target[urdf_idx]);
+                            RCLCPP_INFO(this->get_logger(), "  [policy=%d,mj=%d] %s: motor_target=%.4f", urdf_idx, mj, joint_name.c_str(), motor_target[mj]);
                         }
                     }
                 }
@@ -257,10 +259,11 @@ void InferenceNode::apply_action() {
                 if (apply_count <= 3) {
                     RCLCPP_INFO(this->get_logger(), "=== After process_close_chain (close chain joints) ===");
                     for (auto urdf_idx : close_chain_motor_id_) {
-                        if (urdf_idx >= 0 && static_cast<size_t>(urdf_idx) < motor_target.size() && 
+                        int mj = (urdf_idx >= 0 && urdf_idx < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[urdf_idx] : urdf_idx;
+                        if (mj >= 0 && static_cast<size_t>(mj) < motor_target.size() &&
                             static_cast<size_t>(urdf_idx) < joint_names_.size()) {
                             std::string joint_name = joint_names_[urdf_idx];
-                            RCLCPP_INFO(this->get_logger(), "  [%d] %s: motor_target=%.4f (converted to torque)", urdf_idx, joint_name.c_str(), motor_target[urdf_idx]);
+                            RCLCPP_INFO(this->get_logger(), "  [policy=%d,mj=%d] %s: motor_target=%.4f (converted to torque)", urdf_idx, mj, joint_name.c_str(), motor_target[mj]);
                         }
                     }
                 }
@@ -423,9 +426,8 @@ void InferenceNode::inference() {
             Eigen::Vector3f gravity_b = q_w2b * gravity_w;
             if (gravity_b.z() > gravity_z_upper_){
                 if (simulator_mode_) {
-                    // Simulator 模式：只警告，不退出（允许在仿真中测试摔倒恢复）
-                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
-                                        "Robot fell down in simulator! (gravity_b.z=%.3f > %.3f). Continuing...", 
+                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 15000,
+                                        "Robot fell down in simulator! (gravity_b.z=%.3f > %.3f). Continuing...",
                                         gravity_b.z(), gravity_z_upper_);
                 } else {
                     // 真实硬件模式：安全退出（防止硬件损坏）
@@ -450,11 +452,11 @@ void InferenceNode::inference() {
 
         {
             std::unique_lock<std::mutex> lock(joint_mutex_);
-            // 观察归一化：减去 joint_default_angle（与训练脚本一致）
+            // 观察归一化：减去 joint_default_angle（MuJoCo 序）
             // 训练脚本：q_ = q - default_pos, q_obs[i] = q_[usd2urdf[i]]
-            // Policy 看到的是相对于默认姿态的偏移，而非绝对位置
+            // 这里 q/default 都按 MuJoCo 序，用 usd2urdf 映射到 policy 观测维
             for (int i = 0; i < joint_num_; i++) {
-                // 计算相对于 joint_default_angle 的偏移
+                // 计算相对于 joint_default_angle 的偏移（MuJoCo 序）
                 float q_offset = joint_obs_[usd2urdf_[i]] - static_cast<float>(joint_default_angle_[usd2urdf_[i]]);
                 obs_[offset + i] = q_offset * obs_scales_dof_pos_;
                 // 速度不需要归一化（速度本身就是相对于默认姿态的）
@@ -570,7 +572,7 @@ void InferenceNode::reset_motors() {
     }
     
     if (use_ros_topics_) {
-        // ROS topics 模式：通过 ROS 话题发布 joint_default_angle
+        // ROS topics 模式：通过 ROS 话题发布 joint_default_angle（MuJoCo 序）
         if (!joint_command_publisher_) {
             RCLCPP_ERROR(this->get_logger(), "joint_command_publisher_ is null! Cannot reset motors via ROS topics.");
             return;
@@ -586,7 +588,7 @@ void InferenceNode::reset_motors() {
             process_close_chain(motor_default_q.data(), dummy_vel.data(), dummy_tau.data(), dummy_target.data(), true);
         }
         
-        // 发布 joint_default_angle 到 /joint_command 话题（发布10次，每次延迟100ms）
+        // 发布 joint_default_angle 到 /joint_command 话题（MuJoCo 序，发布10次，每次延迟100ms）
         int publish_count = 10;
         int delay_ms = 100;
         
@@ -652,9 +654,10 @@ void InferenceNode::read_motors() {
         exec_motors_parallel([this](std::shared_ptr<MotorDriver>& motor, int idx) {
             motor->refresh_motor_status();
             std::this_thread::sleep_for(std::chrono::microseconds(200));
-            joint_obs_[idx] = motor->get_motor_pos() * motor_sign_[idx];
-            joint_obs_[joint_num_ + idx] = motor->get_motor_spd() * motor_sign_[idx];
-            joint_torques_[idx] = motor->get_motor_current() * motor_sign_[idx];
+            int mj = (idx < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[idx] : idx;
+            joint_obs_[mj] = motor->get_motor_pos() * motor_sign_[idx];
+            joint_obs_[joint_num_ + mj] = motor->get_motor_spd() * motor_sign_[idx];
+            joint_torques_[mj] = motor->get_motor_current() * motor_sign_[idx];
         });
 
         if (!close_chain_motor_id_.empty()) {
@@ -793,22 +796,23 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
         return;
     }
     
-    // close_chain_motor_id_ 是 URDF 索引（joint_names_ 顺序），直接使用
-    // q_in, vel_in, tau_in, target 都是按 URDF 顺序存储的
+    // close_chain_motor_id_ 为 policy 序索引；q_in/vel_in/tau_in/target 均为 MuJoCo 序
     Eigen::VectorXd q(2), vel(2), tau(2);
     int idx1 = close_chain_motor_id_[0];
     int idx2 = close_chain_motor_id_[1];
-    
-    // 安全检查：确保 URDF 索引在有效范围内
-    if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_) {
-        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid URDF indices (idx1=%d, idx2=%d, joint_num_=%d)", 
-                         idx1, idx2, joint_num_);
+    int mj1 = (idx1 >= 0 && idx1 < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[idx1] : idx1;
+    int mj2 = (idx2 >= 0 && idx2 < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[idx2] : idx2;
+
+    if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_ ||
+        mj1 < 0 || mj1 >= joint_num_ || mj2 < 0 || mj2 >= joint_num_) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid indices (idx1=%d, idx2=%d, mj1=%d, mj2=%d)",
+                         idx1, idx2, mj1, mj2);
         return;
     }
 
-    q << q_in[idx1], q_in[idx2];
-    vel << vel_in[idx1], vel_in[idx2];
-    tau << tau_in[idx1], tau_in[idx2];  // 修复：应该是 tau_in[idx1]，不是 tau[idx1]
+    q << q_in[mj1], q_in[mj2];
+    vel << vel_in[mj1], vel_in[mj2];
+    tau << tau_in[mj1], tau_in[mj2];
 
     // 安全检查：确保 ankle_decouple_ 已初始化
     if (!ankle_decouple_) {
@@ -817,12 +821,12 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
     }
     
     ankle_decouple_->get_forwardQVT(q, vel, tau, true);
-    q_in[idx1] = q[0];
-    q_in[idx2] = q[1];
-    vel_in[idx1] = vel[0];
-    vel_in[idx2] = vel[1];
-    tau_in[idx1] = tau[0];
-    tau_in[idx2] = tau[1];
+    q_in[mj1] = q[0];
+    q_in[mj2] = q[1];
+    vel_in[mj1] = vel[0];
+    vel_in[mj2] = vel[1];
+    tau_in[mj1] = tau[0];
+    tau_in[mj2] = tau[1];
 
     if (!forward_only) {
         // 安全检查：确保 kp_ 和 kd_ 数组大小足够
@@ -837,27 +841,28 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
             RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: target pointer is null");
             return;
         }
-        tau << kp_[idx1] * (q[0] - target[idx1]) + kd_[idx1] * (0.0f - vel[0]),
-               kp_[idx2] * (q[1] - target[idx2]) + kd_[idx2] * (0.0f - vel[1]);
+        tau << kp_[idx1] * (q[0] - target[mj1]) + kd_[idx1] * (0.0f - vel[0]),
+               kp_[idx2] * (q[1] - target[mj2]) + kd_[idx2] * (0.0f - vel[1]);
         ankle_decouple_->get_decoupleQVT(q, vel, tau, true);
-        target[idx1] = tau[0];
-        target[idx2] = tau[1];
+        target[mj1] = tau[0];
+        target[mj2] = tau[1];
     }
 
-    // 第二对闭链关节：直接使用 URDF 索引
     idx1 = close_chain_motor_id_[2];
     idx2 = close_chain_motor_id_[3];
-    
-    // 安全检查：确保 URDF 索引在有效范围内
-    if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_) {
-        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid URDF indices for second pair (idx1=%d, idx2=%d, joint_num_=%d)", 
-                         idx1, idx2, joint_num_);
+    mj1 = (idx1 >= 0 && idx1 < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[idx1] : idx1;
+    mj2 = (idx2 >= 0 && idx2 < static_cast<int>(usd2urdf_.size())) ? usd2urdf_[idx2] : idx2;
+
+    if (idx1 < 0 || idx1 >= joint_num_ || idx2 < 0 || idx2 >= joint_num_ ||
+        mj1 < 0 || mj1 >= joint_num_ || mj2 < 0 || mj2 >= joint_num_) {
+        RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: invalid indices for second pair (idx1=%d, idx2=%d)",
+                         idx1, idx2);
         return;
     }
-    
-    q << q_in[idx1], q_in[idx2];
-    vel << vel_in[idx1], vel_in[idx2];
-    tau << tau_in[idx1], tau_in[idx2];
+
+    q << q_in[mj1], q_in[mj2];
+    vel << vel_in[mj1], vel_in[mj2];
+    tau << tau_in[mj1], tau_in[mj2];
 
     // 安全检查：确保 ankle_decouple_ 已初始化（第二次调用）
     if (!ankle_decouple_) {
@@ -866,12 +871,12 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
     }
     
     ankle_decouple_->get_forwardQVT(q, vel, tau, false);
-    q_in[idx1] = q[0];
-    q_in[idx2] = q[1];
-    vel_in[idx1] = vel[0];
-    vel_in[idx2] = vel[1];
-    tau_in[idx1] = tau[0];
-    tau_in[idx2] = tau[1];
+    q_in[mj1] = q[0];
+    q_in[mj2] = q[1];
+    vel_in[mj1] = vel[0];
+    vel_in[mj2] = vel[1];
+    tau_in[mj1] = tau[0];
+    tau_in[mj2] = tau[1];
 
     if (!forward_only) {
         // 安全检查：确保 kp_ 和 kd_ 数组大小足够
@@ -885,11 +890,11 @@ void InferenceNode::process_close_chain(float* q_in, float* vel_in, float* tau_i
             RCLCPP_ERROR_ONCE(this->get_logger(), "process_close_chain: target pointer is null (second pair)");
             return;
         }
-        tau << kp_[idx1] * (q[0] - target[idx1]) + kd_[idx1] * (0.0f - vel[0]),
-               kp_[idx2] * (q[1] - target[idx2]) + kd_[idx2] * (0.0f - vel[1]);
+        tau << kp_[idx1] * (q[0] - target[mj1]) + kd_[idx1] * (0.0f - vel[0]),
+               kp_[idx2] * (q[1] - target[mj2]) + kd_[idx2] * (0.0f - vel[1]);
         ankle_decouple_->get_decoupleQVT(q, vel, tau, false);
-        target[idx1] = tau[0];
-        target[idx2] = tau[1];
+        target[mj1] = tau[0];
+        target[mj2] = tau[1];
     }
 }
 

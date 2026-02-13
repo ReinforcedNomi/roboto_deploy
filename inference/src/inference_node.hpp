@@ -106,7 +106,6 @@ class InferenceNode : public rclcpp::Node {
         motion_vel_ = std::vector<float>(joint_num_, 0.0);
         cmd_vel_ = std::vector<float>(3, 0.0);
         quat_ = std::vector<float>(4, 0.0);
-        quat_[0] = 1.0f;  // 单位四元数 (w,x,y,z)，首帧 IMU 未到时 gravity_b = (0,0,-1)
         ang_vel_ = std::vector<float>(3, 0.0);
         act_ = std::vector<float>(joint_num_, 0.0);
         last_act_ = std::vector<float>(joint_num_, 0.0);
