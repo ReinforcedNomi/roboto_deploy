@@ -296,6 +296,10 @@ ros2 launch inference simulator.launch.py
 - ✅ **CI/CD**：自动化测试和持续集成
 - ✅ **多团队协作**：算法团队和硬件团队并行开发
 
+#### Simulator 数据流与频率匹配
+
+推理侧：推理周期 dt*decimation（50Hz），apply_action 周期 dt（200Hz）发布 joint_command；推理读 IMU/joint_states 回调缓存。仿真侧：sim_mujoco 每收到 joint_command 执行 CmdCallback，写目标、多次 mj_step、发布一次 /imu 和 /joint_states，故 IMU 与 joint_states 发布频率等于 joint_command 频率（200Hz）。结论：IMU 与 state 以 200Hz 更新、推理以 50Hz 采样，每次推理使用最新观测；仿真每命令推进 dt 秒与 5ms 动作一致；sim 的 dt_ 与 inference 的 dt 一致则频率匹配。
+
 ---
 
 ### 2.4 三种模式对比

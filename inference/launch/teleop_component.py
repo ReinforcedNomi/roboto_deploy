@@ -9,61 +9,43 @@
 
 使用示例：
     from inference.launch.teleop_component import get_teleop_nodes
-    
+
     enable_teleop = LaunchConfiguration('enable_teleop')
-    nodes.extend(get_teleop_nodes(enable_teleop))  # 条件启动
-    # 或
-    nodes.extend(get_teleop_nodes())  # 总是启动
+    nodes.extend(get_teleop_nodes(enable_teleop))  # 条件启动；键盘始终在 xterm 内
+    # 独立 teleop.launch：
+    nodes.extend(get_teleop_nodes(enable_teleop_arg=None, use_teleop_xterm_arg=...))
 """
 
 from launch_ros.actions import Node
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from ament_index_python.packages import get_package_share_directory
 import os
 
 
-def get_teleop_nodes(enable_teleop_arg=None):
+def get_teleop_nodes(enable_teleop_arg=None, use_teleop_xterm_arg=None):
     """
     返回 teleop 相关的节点列表
-    
+
     Args:
-        enable_teleop_arg: LaunchConfiguration 对象，如果为 None 则总是启动
-    
+        enable_teleop_arg: LaunchConfiguration；非 None 时 twist_mux 与键盘均仅在 enable_teleop==true 时启动，
+            且键盘固定包在 xterm 中（适用于桌面/VNC 与 simulator、single、multi 集成）。
+        use_teleop_xterm_arg: 仅当 enable_teleop_arg 为 None（独立 teleop.launch）时生效：
+            true 用 xterm 跑键盘；false 在本终端跑键盘（需在运行 launch 的同一终端按键）。
+
     Returns:
-        list: 包含 twist_mux 和 teleop_keyboard 节点的列表
-    
-    扩展说明：
-        要添加新的控制源（如远程控制、手柄等），只需在此函数中添加新的节点即可。
-        例如，添加远程控制节点：
-        
-        nodes.append(
-            Node(
-                package='your_remote_control_package',
-                executable='remote_control_node',
-                name='remote_control',
-                remappings=[
-                    ('cmd_vel', '/cmd_vel_remote'),
-                ],
-                condition=condition,
-            )
-        )
-        
-        然后在 twist_mux.yaml 中添加对应的输入源配置。
+        list: twist_mux 与 teleop_twist_keyboard 节点
     """
-    # 获取 twist_mux 配置文件路径
     twist_mux_config = os.path.join(
         get_package_share_directory('inference'),
         'config',
-        'twist_mux.yaml'
+        'twist_mux.yaml',
     )
-    
+
     nodes = []
-    
-    # 如果提供了 enable_teleop_arg，使用条件启动；否则总是启动
+
     condition = IfCondition(enable_teleop_arg) if enable_teleop_arg is not None else None
-    
-    # Twist Mux 节点
+
     nodes.append(
         Node(
             package='twist_mux',
@@ -71,30 +53,47 @@ def get_teleop_nodes(enable_teleop_arg=None):
             name='twist_mux',
             output='screen',
             parameters=[twist_mux_config],
+            remappings=[('/cmd_vel_out', '/cmd_vel')],
             condition=condition,
         )
     )
-    
-    # 键盘控制节点
+
+    if enable_teleop_arg is not None:
+        # 与 simulator / single_process / multi_process 集成：避免「只起 mux 无键盘」导致 /cmd_vel 恒为 0
+        keyboard_condition = IfCondition(enable_teleop_arg)
+        # 1920x1080 下将 xterm 放到右侧上方（适度放大）
+        prefix = 'xterm -geometry 60x20+1440+0 -hold -e'
+    else:
+        # teleop.launch.py：twist_mux 常驻；键盘由 use_teleop_xterm 决定是否在 xterm
+        keyboard_condition = None
+        if use_teleop_xterm_arg is None:
+            prefix = 'xterm -hold -e'
+        else:
+            prefix = PythonExpression(
+                ["'xterm -hold -e' if '", use_teleop_xterm_arg, "' == 'true' else ''"]
+            )
+
     nodes.append(
         Node(
             package='teleop_twist_keyboard',
             executable='teleop_twist_keyboard',
             name='teleop_keyboard',
             output='screen',
-            prefix='xterm -e',
+            prefix=prefix,
             remappings=[
                 ('cmd_vel', '/cmd_vel_keyboard'),
             ],
-            parameters=[{
-                'speed': 0.5,
-                'turn': 1.0,
-                'speed_limit': 1.0,
-                'turn_limit': 2.0,
-                'repeat_rate': 10.0,
-            }],
-            condition=condition,
+            parameters=[
+                {
+                    'speed': 0.2,
+                    'turn': 0.1,
+                    'speed_limit': 1.0,
+                    'turn_limit': 2.0,
+                    'repeat_rate': 10.0,
+                }
+            ],
+            condition=keyboard_condition,
         )
     )
-    
+
     return nodes

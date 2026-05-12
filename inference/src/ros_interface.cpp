@@ -366,6 +366,12 @@ void InferenceNode::subs_cmd_callback(const std::shared_ptr<geometry_msgs::msg::
         cmd_vel_[0] = std::clamp(msg->linear.x, clip_cmd_[0], clip_cmd_[1]);
         cmd_vel_[1] = std::clamp(msg->linear.y, clip_cmd_[2], clip_cmd_[3]);
         cmd_vel_[2] = std::clamp(msg->angular.z, clip_cmd_[4], clip_cmd_[5]);
+        // 诊断：键盘/teleop 链路是否联通（非零时每 5 秒打一次）
+        bool non_zero = (std::abs(msg->linear.x) > 1e-6f || std::abs(msg->linear.y) > 1e-6f || std::abs(msg->angular.z) > 1e-6f);
+        if (non_zero) {
+            RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                "Teleop cmd_vel received: linear.x=%.3f y=%.3f angular.z=%.3f (-> obs)", cmd_vel_[0], cmd_vel_[1], cmd_vel_[2]);
+        }
     }
 }
 

@@ -2,6 +2,22 @@
 
 本文档说明如何将 sim_mujoco 中的机器人模型替换为你自己的模型。
 
+## 配置修改无需重新编译
+
+**使用 symlink-install 构建后，修改配置文件无需重新编译**：
+
+```bash
+# 使用 symlink-install 构建（与 inference 一致）
+colcon build --packages-select sim_mujoco --symlink-install
+source install/setup.bash
+```
+
+之后修改 `simulator/sim_mujoco/cfg/sim_x1.yaml` 后，只需**重启 sim_mujoco 节点**（或重新 launch），无需重新编译。
+
+**原理**：symlink-install 会在 install 目录创建指向源码的符号链接，节点读取的配置文件实际就是源码文件，修改源码后重启节点即可生效。
+
+---
+
 ## 需要修改的文件和配置
 
 ### 1. 准备 MuJoCo 模型文件

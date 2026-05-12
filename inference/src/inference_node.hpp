@@ -120,10 +120,12 @@ class InferenceNode : public rclcpp::Node {
 
         auto sensor_data_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
         auto control_command_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile();
+        // twist_mux / teleop_twist_keyboard 通常按 Reliable 发布 /cmd_vel；用 Best Effort 订阅会 QoS 不兼容、收不到速度
+        auto cmd_vel_sub_qos = rclcpp::QoS(rclcpp::KeepLast(10)).reliable().durability_volatile();
         joy_subscription_ = this->create_subscription<sensor_msgs::msg::Joy>(
             "/joy", sensor_data_qos, std::bind(&InferenceNode::subs_joy_callback, this, std::placeholders::_1));
         cmd_subscription_ = this->create_subscription<geometry_msgs::msg::Twist>(
-            "/cmd_vel", sensor_data_qos, std::bind(&InferenceNode::subs_cmd_callback,this, std::placeholders::_1
+            "/cmd_vel", cmd_vel_sub_qos, std::bind(&InferenceNode::subs_cmd_callback,this, std::placeholders::_1
         ));
         elevation_subscription_ = this->create_subscription<std_msgs::msg::Float32MultiArray>(
             perception_obs_topic_, sensor_data_qos,

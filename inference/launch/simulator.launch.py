@@ -4,14 +4,14 @@ Simulator 模式（Simulator Mode）
 - 支持全模拟、部分模拟
 - 开发安全
 - 适用于算法开发和仿真测试
-- 可选集成键盘控制（通过 enable_teleop 参数）
+- 可选集成键盘控制（通过 enable_teleop 参数；桌面/VNC 下键盘在 xterm 中）
 """
 
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from ament_index_python.packages import get_package_share_directory
 import os
 import sys
@@ -23,83 +23,91 @@ if launch_dir not in sys.path:
 
 from teleop_component import get_teleop_nodes
 
+
 def generate_launch_description():
-    # Launch 参数：是否启用遥控控制
     enable_teleop_arg = DeclareLaunchArgument(
         'enable_teleop',
         default_value='false',
-        description='Enable teleop control (keyboard + twist_mux)'
+        description='Enable teleop (twist_mux + teleop_keyboard in xterm when true)',
     )
-    # 获取配置文件路径
+    use_inference_xterm_arg = DeclareLaunchArgument(
+        'use_inference_xterm',
+        default_value='true',
+        description='Run inference_node in xterm for A/B/X/Y/Q (default on; set false if stdin is a real TTY)',
+    )
+
     inference_config = os.path.join(
         get_package_share_directory('inference'),
         'config',
-        'inference.yaml'
+        'inference.yaml',
     )
-    
+
     robot_config = os.path.join(
         get_package_share_directory('inference'),
         'config',
-        'robot.yaml'
+        'robot.yaml',
     )
-    
-    # 获取 motors 配置文件路径（包含 kp, kd, motor_sign 等参数）
+
     motor_config = os.path.join(
         get_package_share_directory('motors'),
         'config',
-        'motors.yaml'
+        'motors.yaml',
     )
-    
-    # 获取 sim_mujoco 配置文件路径
+
     sim_mujoco_config = os.path.join(
         get_package_share_directory('sim_mujoco'),
         'cfg',
-        'sim_x1.yaml'
+        'sim_x1.yaml',
     )
-    
-    # Simulator 模式示例：MuJoCo 仿真器 + Inference
-    # sim_mujoco 提供完整的仿真环境（IMU + 电机）
-    # 支持任意组合：全真实、全模拟、或部分模拟
-    #
-    # 配置修改无需重新编译：使用 colcon build --symlink-install 构建后，
-    # 修改 simulator/sim_mujoco/cfg/sim_x1.yaml 后只需重启节点即可生效
-    
+
     enable_teleop = LaunchConfiguration('enable_teleop')
-    
+    use_inference_xterm = LaunchConfiguration('use_inference_xterm')
+
+    inference_params = [
+        inference_config,
+        robot_config,
+        motor_config,
+        {'use_ros_topics': True, 'simulator_mode': True},
+    ]
+
     nodes = [
-        # MuJoCo 仿真节点（提供 IMU 和电机仿真）
-        # 发布 /imu 和 /joint_states，订阅 /joint_command
         Node(
             package='sim_mujoco',
             executable='sim_mujoco_node',
             name='sim_mujoco_node',
             output='screen',
             parameters=[
-                sim_mujoco_config,  # 加载 yaml 内容作为参数（model_file, dt, topics 等）
-                motor_config,  # 加载 motors.yaml 获取 kp, kd, motor_sign 等参数
-                robot_config,  # 加载 robot.yaml 获取 joint_default_angle（初始站立姿态）
+                sim_mujoco_config,
+                motor_config,
+                robot_config,
             ],
-        ),        
-        # Inference Node (Simulator 模式必须使用 ROS 接口)
+        ),
         Node(
             package='inference',
             executable='inference_node',
             name='inference_node',
             output='screen',
-            parameters=[
-                inference_config,
-                robot_config,
-                motor_config,  # 加载 motors.yaml 获取 kp, kd, motor_sign 等参数
-                {'use_ros_topics': True, 'simulator_mode': True}
-            ],
+            parameters=inference_params,
+            # 1920x1080 下将 inference xterm 放到右侧下方（适度放大，与 teleop 上下排列）
+            prefix='xterm -geometry 60x20+1440+540 -hold -e',
+            condition=IfCondition(use_inference_xterm),
+        ),
+        Node(
+            package='inference',
+            executable='inference_node',
+            name='inference_node',
+            output='screen',
+            parameters=inference_params,
+            condition=UnlessCondition(use_inference_xterm),
         ),
     ]
-    
-    # 可选：遥控控制节点（使用可复用组件）
-    # 当 enable_teleop=true 时启动
+
     nodes.extend(get_teleop_nodes(enable_teleop))
-    
-    return LaunchDescription([
-        enable_teleop_arg,
-        *nodes
-    ])
+
+    return LaunchDescription(
+        [
+            enable_teleop_arg,
+            use_inference_xterm_arg,
+            *nodes,
+        ]
+    )
